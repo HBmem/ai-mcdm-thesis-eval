@@ -6,6 +6,7 @@ from src.ai.comprehension.context import (
 )
 from src.ai.comprehension.models import (
     DiagnosticKind,
+    EvidenceReference,
     ValidationIssue,
 )
 from src.ai.reporting.context import (
@@ -17,6 +18,16 @@ from src.ai.reporting.models import (
     ReportClaim,
     ReportSection,
 )
+from src.ai.models.analysis import ClaimKind
+from src.ai.reporting.headlines import headline_claims
+
+
+REPORT_CLAIM_KINDS: dict[str, tuple[ClaimKind, ...]] = {
+    "computed_result": ("fact",),
+    "descriptive_comparison": ("inference",),
+    "contextual_interpretation": ("fact", "inference", "hypothesis"),
+    "evidence_gap": ("evidence_gap",),
+}
 
 
 ReportSectionName = Literal[
@@ -66,6 +77,29 @@ def _completed_diagnostic_ids(
             and diagnostic.kind in allowed_kinds
         )
     }
+
+
+def required_diagnostic_sections(reporting_input: DataExplanationReportingInput) -> dict[str, bool]:
+    return {
+        section_name: bool(_completed_diagnostic_ids(reporting_input, section_name))
+        for section_name in _OPTIONAL_SECTION_KINDS
+    }
+
+
+def eligible_diagnostic_reference_ids(
+    reporting_input: DataExplanationReportingInput,
+    offered: dict[str, EvidenceReference],
+) -> dict[str, tuple[str, ...]]:
+    eligible = {}
+    for section in _OPTIONAL_SECTION_KINDS:
+        diagnostic_ids = _completed_diagnostic_ids(reporting_input, section)
+        eligible[section] = tuple(
+            evidence_id for evidence_id, reference in offered.items()
+            if reference.object_type == "diagnostic"
+            and reference.object_id in diagnostic_ids
+            and reference.field_path[:1] == ("result",)
+        )
+    return eligible
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,9 +171,20 @@ def validate_report_response(
     *,
     reporting_input: DataExplanationReportingInput,
     report: DataExplanationReport,
+    require_claim_labels: bool = True,
+    require_primary_diagnostic: bool = False,
+    require_headlines: bool = False,
 ) -> ReportValidationResult:
     claims = extract_report_claims(report)
     issues: list[ValidationIssue] = []
+    if require_headlines:
+        expected = headline_claims(reporting_input)
+        if report.aggregate_results.claims[:len(expected)] != expected:
+            issues.append(ValidationIssue(
+                code="headline_facts_mismatch",
+                message="Application-owned headline claims must exactly match the saved calculation.",
+                response_path=("aggregate_results", "claims"),
+            ))
 
     available_evidence = {
         reference.identity()
@@ -154,6 +199,31 @@ def validate_report_response(
     }
 
     for candidate in claims:
+        claim = candidate.claim
+        label_error = claim.label_error(
+            REPORT_CLAIM_KINDS[claim.claim_type], required=require_claim_labels,
+        )
+        if label_error:
+            issues.append(ValidationIssue(
+                code="invalid_claim_label",
+                message=label_error,
+                response_path=candidate.response_path,
+            ))
+        if claim.claim_kind == "hypothesis" and (
+            candidate.section != "limitations"
+            or not (claim.verification_needed or "").strip()
+        ):
+            issues.append(ValidationIssue(
+                code="invalid_report_hypothesis",
+                message="Report hypotheses belong in limitations and require a verification step.",
+                response_path=candidate.response_path,
+            ))
+        elif claim.claim_kind != "hypothesis" and claim.verification_needed is not None:
+            issues.append(ValidationIssue(
+                code="unexpected_verification_step",
+                message="Use verification_needed only for a hypothesis.",
+                response_path=(*candidate.response_path, "verification_needed"),
+            ))
         for evidence_index, reference in enumerate(
             candidate.claim.evidence
         ):
@@ -234,6 +304,11 @@ def validate_report_response(
             reporting_input,
             section_name,
         )
+        if require_primary_diagnostic:
+            diagnostic_ids &= {
+                reference.object_id for reference in reporting_input.available_evidence
+                if reference.object_type == "diagnostic" and reference.field_path[:1] == ("result",)
+            }
 
         if section is None:
             if diagnostic_ids:
@@ -268,6 +343,21 @@ def validate_report_response(
         for candidate in claims_by_section[
             section_name
         ]:
+            if require_primary_diagnostic:
+                evidence = candidate.claim.evidence[:1]
+                if (
+                    candidate.claim.claim_type == "evidence_gap"
+                    or not evidence
+                    or evidence[0].object_type != "diagnostic"
+                    or evidence[0].object_id not in diagnostic_ids
+                    or evidence[0].field_path[:1] != ("result",)
+                ):
+                    issues.append(ValidationIssue(
+                        code="invalid_primary_diagnostic",
+                        message="Cite an eligible completed diagnostic result first. Put standalone evidence gaps in limitations.",
+                        response_path=(*candidate.response_path, "evidence"),
+                    ))
+                continue
             cited_diagnostic_ids = {
                 reference.object_id
                 for reference in candidate.claim.evidence

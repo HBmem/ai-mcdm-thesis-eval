@@ -4,12 +4,17 @@ from src.ai.comprehension.models import (
 from src.ai.reporting.models import (
     DataExplanationReportingInput,
 )
-from src.ai.reporting.serialization import (
-    render_reporting_input_json,
-)
+from src.ai.reporting.headlines import headline_claims
+from src.ai.reporting.validation import eligible_diagnostic_reference_ids
+from src.ai.wire import EvidenceCatalog, ProjectionTier, compact_json
 
-
-DATA_EXPLANATION_REPORTING_PROMPT_VERSION = "data-explanation-reporting-v2"
+DATA_EXPLANATION_REPORTING_PROMPT_VERSION = "data-explanation-reporting-v5"
+REPORTING_LABEL_PROMPT_VERSIONS = {
+    DATA_EXPLANATION_REPORTING_PROMPT_VERSION,
+    "data-explanation-reporting-v3",
+    "data-explanation-reporting-v4",
+}
+REPORTING_VERIFIED_PROMPT_VERSIONS = {"data-explanation-reporting-v5"}
 
 
 DATA_EXPLANATION_REPORTING_SYSTEM_PROMPT = """
@@ -30,13 +35,21 @@ independent evidence.
 
 For every claim:
 
-- Copy evidence references exactly from available_evidence.
+- Select keys from available_evidence for evidence arrays (for example ["E1"]
+  if E1 supports the claim). Each key maps to [object type, object ID, field path].
+  Diagnostic data shows supplied summaries and may omit detailed internals.
 - Do not construct or extend evidence paths.
 - Use source_finding_ids only for lineage to relevant
   comprehension findings.
 - Never treat a source finding ID as evidence.
-- Use an empty evidence collection only for an evidence_gap
-  claim when no supplied reference can establish the gap.
+- Outside analytical sections, use empty evidence only for an evidence_gap
+  when no supplied reference establishes the gap. In analytical sections,
+  evidence is supplementary and can be empty when the primary result suffices.
+  Put standalone evidence gaps in limitations.
+
+The application inserts application_headlines from recorded calculations.
+Interpret their implications without repeating their figures, ranking, or
+winner statements. Describe other baseline score margins in aggregate_results.
 
 Classify claims carefully:
 
@@ -48,6 +61,20 @@ Classify claims carefully:
   what supplied evidence means within this decision model;
 - evidence_gap: information that is absent, ambiguous, or
   not established by the available evidence.
+
+Supply claim_kind and confidence for every claim. Label computed_result as
+fact, descriptive_comparison as inference, and evidence_gap as evidence_gap.
+Use contextual_interpretation with fact for explicitly recorded context,
+inference for a qualified implication, or hypothesis for a testable conjecture.
+Keep each claim focused on one kind. Use high confidence for unambiguous
+evidence or direct deductions, medium when materially qualified, and low
+when support is weak. Confidence concerns the supplied evidence, not external
+verification.
+
+Put hypotheses only in limitations. Cite the observation that motivates
+the hypothesis, use medium or low confidence, and fill verification_needed
+with the specific evidence or evaluation that could test it. Keep that
+field null for other claims.
 
 You may subtract recorded scores from the same ranking, compare
 completed sensitivity cases, and check Pareto dominance using
@@ -117,6 +144,12 @@ Place each in the most relevant existing section and avoid
 repeating its details elsewhere. If fewer are supported, include
 only those and identify the relevant evidence gap, if any.
 
+Check the supplied Pareto, matching-profile, margin, and group-weight
+outlier diagnostics. Cite completed diagnostic results for their recorded
+facts and label decision implications separately as inferences. Treat
+group-weight flags as descriptive screening, and distinguish a check with
+no flags from a check that could not be evaluated.
+
 Optional analytical sections follow strict rules:
 
 - agreement must be null unless a completed agreement
@@ -126,9 +159,10 @@ Optional analytical sections follow strict rules:
 - robustness must be null unless a completed robustness or
   sensitivity diagnostic is supplied.
 
-When an applicable completed diagnostic is supplied, include
-the corresponding section. Every claim in that section must
-cite the applicable diagnostic evidence.
+When eligible_diagnostic_evidence lists IDs for an analytical section, include
+that section. For each claim pick a diagnostic_evidence_id from that section's
+list. Use evidence for supplementary IDs only and do not repeat the primary
+ID. Return null for a section whose list is empty.
 Use each diagnostic only for the entities it covers. Identify
 when a sensitivity finding concerns a group ranking and when
 it concerns the aggregate session ranking.
@@ -146,12 +180,23 @@ independently.
 """.strip()
 
 
+def reporting_provider_payload(
+    snapshot: DataExplanationReportingInput, catalog: EvidenceCatalog, tier: ProjectionTier,
+):
+    payload, offered = catalog.project(snapshot, tier)
+    payload["eligible_diagnostic_evidence"] = eligible_diagnostic_reference_ids(snapshot, offered)
+    payload["application_headlines"] = [claim.statement for claim in headline_claims(snapshot)]
+    return payload, offered
+
+
 def build_data_explanation_reporting_messages(
     snapshot: DataExplanationReportingInput,
+    payload: str | None = None,
+    short: bool = False,
 ) -> tuple[PromptMessage, ...]:
-    payload = render_reporting_input_json(
-        snapshot
-    )
+    if payload is None:
+        catalog = EvidenceCatalog(snapshot.available_evidence)
+        payload = compact_json(reporting_provider_payload(snapshot, catalog, "short" if short else "compact")[0])
 
     return (
         PromptMessage(
@@ -163,9 +208,18 @@ def build_data_explanation_reporting_messages(
         PromptMessage(
             role="user",
             content=(
-                f"{DATA_EXPLANATION_REPORTING_TASK}\n\n"
+                f"{REPORTING_SHORT_TASK if short else DATA_EXPLANATION_REPORTING_TASK}\n\n"
                 "REPORTING_INPUT:\n"
                 f"{payload}"
             ),
         ),
     )
+
+
+REPORTING_SHORT_TASK = (
+    "Fill all required sections with concise, material claims. Include an analytical section "
+    "when its eligibility list has IDs. Select a diagnostic_evidence_id from that list for "
+    "each claim. Return null for empty lists. Put standalone evidence gaps in limitations "
+    "and baseline score margins in aggregate_results. Interpret application headlines "
+    "without restating them. Use one sentence per claim and the fewest sufficient IDs."
+)

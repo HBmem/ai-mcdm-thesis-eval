@@ -44,6 +44,7 @@ from src.experiments.progress import (
 from src.experiments.results import RunResult
 from src.experiments.storage import output_flags, save_run, write_json_atomic, ArtifactWriteError
 from src.experiments.comparison import evaluate_comparisons
+from src.mcdm.diagnostics import calculate_participant_profile_counts
 from src.mcdm.enums import (
     WeightingMethod, RankingMethod, MeanMethod, GroupPowerMethod,
     EmptyGroupPolicy, OnExceedancePolicy, PairwisePreference,
@@ -2717,10 +2718,13 @@ def execute_experiments(
             run_directory = run_artifact_directory(run)
 
             repetition_statuses = []
+            profile_counts = calculate_participant_profile_counts(result)
             session_diagnostics = (
-                build_session_diagnostic_contexts(result)
+                build_session_diagnostic_contexts(result, profile_counts=profile_counts)
             )
-            diagnostics_by_group = build_group_diagnostic_contexts(result)
+            diagnostics_by_group = build_group_diagnostic_contexts(
+                result, profile_counts=profile_counts,
+            )
 
             for ai_repetition in range(
                 1,

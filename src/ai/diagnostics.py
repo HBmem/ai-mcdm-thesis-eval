@@ -1,5 +1,7 @@
 """Adapters that expose deterministic diagnostics at the AI boundary."""
 
+from pydantic import JsonValue
+
 from src.ai.comprehension.models import DiagnosticContext
 from src.experiments.results import RunResult
 from src.mcdm.diagnostics import (
@@ -9,13 +11,79 @@ from src.mcdm.diagnostics import (
     calculate_consistency_warnings,
     calculate_criterion_removal_effects,
     calculate_cross_group_rank_correlations,
+    calculate_group_weight_outliers,
     calculate_leave_one_group_out,
+    calculate_pareto_dominance,
+    calculate_participant_profile_counts,
     calculate_score_rank_margins,
     calculate_winner_agreement,
     calculate_cross_group_weight_dispersion,
 )
+from src.mcdm.models.session import DecisionSession
 
 DEFAULT_ABSOLUTE_WEIGHT_DELTA = 0.05
+PROFILE_COUNT_LIMITATION = (
+    "Matching exact modeled judgment matrices do not establish how the profiles originated "
+    "or whether they came from independent participants."
+)
+
+
+def _build_session_pre_analysis(
+    result: RunResult,
+    profile_counts: dict[str, dict[str, JsonValue]],
+) -> tuple[DiagnosticContext, ...]:
+    session_calculation = result.mcdm.session
+    if session_calculation is None:
+        return ()
+    session = DecisionSession.model_validate(result.inputs["session"])
+    group_ids = tuple(profile_counts)
+
+    try:
+        dominance = calculate_pareto_dominance(session)
+    except DiagnosticNotEvaluableError as error:
+        dominance = None
+        dominance_limitations = (str(error),)
+    else:
+        dominance_limitations = (
+            "Dominance applies only to the supplied criterion values and directions. "
+            "It does not verify feasibility or change the ranking.",
+        )
+
+    return (
+        DiagnosticContext(
+            diagnostic_id="session:pareto_dominance",
+            kind="other",
+            method="all_resolved_criteria_pareto_dominance_v1",
+            entity_ids=(session_calculation.entity_id,),
+            status="completed" if dominance is not None else "not_evaluable",
+            result=dominance,
+            limitations=dominance_limitations,
+        ),
+        DiagnosticContext(
+            diagnostic_id="session:participant_profile_duplicates",
+            kind="other",
+            method="exact_pairwise_matrix_multiplicities_v1",
+            entity_ids=(*group_ids, session_calculation.entity_id),
+            status="completed",
+            result={"groups": profile_counts},
+            limitations=(PROFILE_COUNT_LIMITATION,),
+        ),
+        DiagnosticContext(
+            diagnostic_id="session:group_weight_outliers",
+            kind="other",
+            method="applied_weight_linear_quartile_tukey_fences_v1",
+            entity_ids=(*group_ids, session_calculation.entity_id),
+            status="completed",
+            result=calculate_group_weight_outliers(
+                tuple(result.mcdm.groups), tuple(criterion.id for criterion in session.criteria),
+            ),
+            limitations=(
+                "Tukey fences screen modeled applied weights within groups using the same "
+                "ranking criteria. They are descriptive and do not establish invalid judgments "
+                "or population differences.",
+            ),
+        ),
+    )
 
 
 def _ranking_context_target(session_id: str, group_id: str | None) -> tuple[str, str]:
@@ -486,9 +554,12 @@ def build_group_diagnostic_contexts(
     result: RunResult,
     *,
     absolute_weight_delta: float = DEFAULT_ABSOLUTE_WEIGHT_DELTA,
+    profile_counts: dict[str, dict[str, JsonValue]] | None = None,
 ) -> dict[str, tuple[DiagnosticContext, ...]]:
     """Build diagnostics for each group with a completed numerical calculation."""
     consistency = calculate_consistency_warnings(result)
+    if profile_counts is None:
+        profile_counts = calculate_participant_profile_counts(result)
     assessments = {
         entry.entity_id: entry for entry in consistency.entity_assessments
         if entry.scope == "group"
@@ -541,6 +612,15 @@ def build_group_diagnostic_contexts(
                     "Participant evidence is summarized without participant identifiers.",
                 ),
             ),
+            DiagnosticContext(
+                diagnostic_id=f"group:{group_id}:participant_profile_duplicates",
+                kind="other",
+                method="exact_pairwise_matrix_multiplicities_v1",
+                entity_ids=(group_id,),
+                status="completed",
+                result=profile_counts[group_id],
+                limitations=(PROFILE_COUNT_LIMITATION,),
+            ),
             build_bounded_weight_perturbation_context(
                 result, absolute_weight_delta=absolute_weight_delta, group_id=group_id,
             ),
@@ -554,6 +634,7 @@ def build_session_diagnostic_contexts(
     result: RunResult,
     *,
     absolute_weight_delta: float = DEFAULT_ABSOLUTE_WEIGHT_DELTA,
+    profile_counts: dict[str, dict[str, JsonValue]] | None = None,
 ) -> tuple[DiagnosticContext, ...]:
     diagnostics = list(
         build_cross_group_diagnostic_contexts(result)
@@ -595,6 +676,9 @@ def build_session_diagnostic_contexts(
     ))
     diagnostics.append(build_criterion_removal_context(result))
     diagnostics.append(build_alternative_removal_context(result))
+    if profile_counts is None:
+        profile_counts = calculate_participant_profile_counts(result)
+    diagnostics.extend(_build_session_pre_analysis(result, profile_counts))
 
     return tuple(diagnostics)
 

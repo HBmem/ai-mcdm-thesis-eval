@@ -1,9 +1,13 @@
 from src.ai.advisory.models import PolicyDecisionAdvisoryInput
-from src.ai.advisory.serialization import canonical_advisory_input_json
 from src.ai.comprehension.models import PromptMessage
+from src.ai.wire import EvidenceCatalog, compact_json
+from src.ai.advisory.wire import case_payload, project_cases
 
-
-POLICY_DECISION_ADVISORY_PROMPT_VERSION = "policy-decision-advisory-v2"
+POLICY_DECISION_ADVISORY_PROMPT_VERSION = "policy-decision-advisory-v5"
+ADVISORY_LABEL_PROMPT_VERSIONS = {
+    POLICY_DECISION_ADVISORY_PROMPT_VERSION, "policy-decision-advisory-v3", "policy-decision-advisory-v4",
+}
+ADVISORY_CASE_PROMPT_VERSIONS = {"policy-decision-advisory-v5"}
 
 
 ADVISORY_SYSTEM_PROMPT = """
@@ -19,8 +23,10 @@ for criterion directions. You may
 derive simple comparisons from supplied values. Explain the derivation and
 cite every field used. Claims about repeated participant profiles require
 participant-level evidence or a supplied duplication diagnostic. Ground each
-item in the underlying source evidence and copy citations exactly from
-evidence_snapshot.available_evidence. Do not
+item in the underlying source evidence. In evidence arrays use only keys from
+evidence_snapshot.available_evidence (for example ["E1"] if E1 is offered and
+supports the item). Each key maps to [object type, object ID, field path].
+Diagnostic data shows supplied summaries and may omit detailed internals. Do not
 create or extend evidence references or cite report claims or findings
 as independent evidence.
 
@@ -37,6 +43,14 @@ When supported, surface at least one material finding that goes beyond
 repeating ranks, weights, or diagnostic outcomes. Focus on findings that
 justify a concrete investigation or model change.
 
+Supply claim_kind and confidence for every item. For an improvement, label
+its issue fact if explicitly recorded, inference if derived, or evidence_gap
+if it concerns missing information. Describe expected benefits as prospective.
+Label a proposed configuration hypothesis. The application labels evaluated cases.
+Use high confidence for unambiguous evidence or direct deductions, medium
+when materially qualified, and low when support is weak. Hypotheses use
+medium or low confidence. Confidence concerns the supplied evidence.
+
 For each improvement, describe the issue, cite the evidence, and
 propose a modification. State the expected analytical benefit and
 distinguish it from any observed change in rank or score. State the
@@ -46,13 +60,11 @@ requirements when none are identified.
 
 For each conditional alternative, use one of these statuses:
 
-- evaluated: Use a completed case from a completed
-  one_at_a_time_ranking_criterion_removal_v1 diagnostic. Name the
-  entity and the single removed criterion. Supply the diagnostic ID,
-  entity ID, removed criterion ID, and the case's recorded winner IDs,
-  preserving any ties. Cite the diagnostic's result using the offered
-  reference. State the observed consequence only for that case and
-  include its limitations.
+- evaluated: Select a case_id from evaluated_cases. The application writes the
+  configuration, outcome, winners, limitations, and primary result citation.
+  Return only status, case_id, and an evidence array of optional supplementary
+  citations. Use only citations for the case's entity or shared scenario context.
+  The evaluated branch is unavailable when evaluated_cases is empty.
 - proposed: Describe the configuration, state the question to evaluate
   and the evaluation needed, and include supporting evidence and
   limitations. Leave the outcome open. Do not predict ranks, scores,
@@ -62,12 +74,27 @@ For each conditional alternative, use one of these statuses:
 
 def build_policy_decision_advisory_messages(
     snapshot: PolicyDecisionAdvisoryInput,
+    payload: str | None = None,
+    short: bool = False,
 ) -> tuple[PromptMessage, ...]:
-    payload = canonical_advisory_input_json(snapshot)
+    if payload is None:
+        catalog = EvidenceCatalog(snapshot.evidence_snapshot.available_evidence)
+        projected, offered = catalog.project(snapshot, "short" if short else "compact")
+        cases, primary = project_cases(snapshot, offered)
+        projected["evaluated_cases"] = {key: case_payload(case, primary[key]) for key, case in cases.items()}
+        payload = compact_json(projected)
     return (
         PromptMessage(role="system", content=ADVISORY_SYSTEM_PROMPT),
         PromptMessage(
             role="user",
-            content=f"{ADVISORY_TASK}\n\nADVISORY_INPUT:\n{payload}",
+            content=f"{ADVISORY_SHORT_TASK if short else ADVISORY_TASK}\n\nADVISORY_INPUT:\n{payload}",
         ),
     )
+
+
+ADVISORY_SHORT_TASK = (
+    "Return the most material grounded improvements and conditional alternatives. "
+    "For evaluated alternatives select an offered case_id and use only same-entity or shared "
+    "supplementary citations. For proposed alternatives give a testable question and an "
+    "evaluation step. Leave a collection empty when no item is supported."
+)

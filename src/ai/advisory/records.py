@@ -3,6 +3,7 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, Field, model_validator
 
 from src.ai.advisory.models import PolicyDecisionAdvisoryInput, PolicyDecisionAdvisoryResponse
+from src.ai.advisory.prompts import ADVISORY_CASE_PROMPT_VERSIONS, ADVISORY_LABEL_PROMPT_VERSIONS
 from src.ai.advisory.serialization import hash_advisory_input
 from src.ai.advisory.validation import validate_policy_decision_advisory_response
 from src.ai.backend import BackendReceipt, ProviderErrorDetails
@@ -71,6 +72,12 @@ class AdvisoryCallRecord(Record):
     attempt: int = Field(ge=1)
     input_snapshot: PolicyDecisionAdvisoryInput
     messages: tuple[PromptMessage, ...] = ()
+    provider_schema_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None)
+    projection_tier: Literal["compact", "short"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    attempt_mode: Literal["full", "item_repair"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    repair_source_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    repair_targets: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    normalizations: tuple[ValidationIssue, ...] = Field(default=(), exclude_if=lambda value: not value)
     status: Literal["completed", "failed"]
     started_at: AwareDatetime
     completed_at: AwareDatetime
@@ -91,6 +98,12 @@ class AdvisoryCallRecord(Record):
 
         if self.completed_at < self.started_at:
             raise ValueError("Call completion cannot precede its start.")
+
+        if self.attempt_mode == "item_repair":
+            if not self.repair_source_call_id or not self.repair_targets:
+                raise ValueError("An item repair requires a source call and targets.")
+        elif self.repair_source_call_id is not None or self.repair_targets:
+            raise ValueError("Only item repairs can carry a source call and targets.")
 
         if self.status == "failed":
             if self.error is None:
@@ -139,6 +152,8 @@ class AdvisoryCallRecord(Record):
         issues = validate_policy_decision_advisory_response(
             advisory_input=self.input_snapshot,
             response=self.parsed_response,
+            require_claim_labels=self.request.prompt_version in ADVISORY_LABEL_PROMPT_VERSIONS,
+            require_verified_cases=self.request.prompt_version in ADVISORY_CASE_PROMPT_VERSIONS,
         )
         if issues:
             details = ", ".join(
@@ -171,6 +186,8 @@ class PolicyDecisionAdvisoryArtifact(Record):
         issues = validate_policy_decision_advisory_response(
             advisory_input=self.input_snapshot,
             response=self.response,
+            require_claim_labels=self.request.prompt_version in ADVISORY_LABEL_PROMPT_VERSIONS,
+            require_verified_cases=self.request.prompt_version in ADVISORY_CASE_PROMPT_VERSIONS,
         )
         if issues:
             details = ", ".join(

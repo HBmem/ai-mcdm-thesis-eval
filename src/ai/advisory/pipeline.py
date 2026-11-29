@@ -24,9 +24,13 @@ from src.ai.advisory.records import (
     validate_advisory_request_binding,
 )
 from src.ai.advisory.validation import (
+    ADVISORY_CONFIGURATION_KINDS,
+    ADVISORY_IMPROVEMENT_KINDS,
     validate_policy_decision_advisory_response,
 )
 from src.ai.backend import BackendCallError, StructuredAIBackend
+from src.ai.advisory.wire import AdvisoryRepair, AdvisoryWire
+from src.ai.models.analysis import ValidationIssue
 from src.ai.reporting.context import validate_reporting_available_evidence
 from src.ai.retry import choose_retry_delay
 
@@ -60,6 +64,13 @@ class AdvisoryOutcome:
                     "Every nonfinal advisory call must be a failed "
                     "attempt with a scheduled retry."
                 )
+
+        earlier_failed_drafts = set()
+        for call in self.calls:
+            if call.attempt_mode == "item_repair" and call.repair_source_call_id not in earlier_failed_drafts:
+                raise ValueError("An item repair must reference an earlier failed full draft.")
+            if call.attempt_mode == "full" and call.status == "failed":
+                earlier_failed_drafts.add(call.call_id)
 
         if self.calls[-1].retry is not None:
             raise ValueError(
@@ -130,15 +141,34 @@ def run_policy_decision_advisory(
         )
         return AdvisoryOutcome(calls=(call,))
 
-    messages = build_policy_decision_advisory_messages(input_snapshot)
-    backend_messages = tuple(
-        {"role": message.role, "content": message.content}
-        for message in messages
+    wire = AdvisoryWire(
+        snapshot=input_snapshot, references=input_snapshot.evidence_snapshot.available_evidence,
+        build_messages=lambda payload, short: build_policy_decision_advisory_messages(input_snapshot, payload, short),
+        model=PolicyDecisionAdvisoryResponse,
+        claim_rules={
+            "ImprovementProposal": {"improvement": ADVISORY_IMPROVEMENT_KINDS},
+            "EvaluatedConfiguration": {"evaluated": ADVISORY_CONFIGURATION_KINDS["evaluated"]},
+            "ProposedConfiguration": {"proposed": ADVISORY_CONFIGURATION_KINDS["proposed"]},
+        },
     )
 
     calls: list[AdvisoryCallRecord] = []
+    pending: AdvisoryRepair | None = None
 
     for attempt in range(1, max_retries + 2):
+        messages, full_contract = wire.attempt()
+        contract = full_contract
+        if pending is not None:
+            messages, contract = pending.attempt(input_snapshot, full_contract)
+            if wire.feedback is not None:
+                messages = (*messages, wire.feedback)
+        audit = {
+            "provider_schema_hash": contract.fingerprint, "projection_tier": wire.tier,
+            "attempt_mode": "item_repair" if pending is not None else "full",
+            "repair_source_call_id": pending.source_call_id if pending else None,
+            "repair_targets": pending.targets if pending else (),
+        }
+        call_id = uuid4().hex
         emit(AdvisoryCallProgress(
             stage=request.stage,
             attempt=attempt,
@@ -149,8 +179,9 @@ def run_policy_decision_advisory(
 
         try:
             generation = backend.generate_structured(
-                messages=backend_messages,
+                messages=tuple(message.model_dump() for message in messages),
                 response_model=PolicyDecisionAdvisoryResponse,
+                contract=contract,
             )
         except BackendCallError as error:
             can_retry = error.retryable and attempt <= max_retries
@@ -166,11 +197,13 @@ def run_policy_decision_advisory(
             )
 
             calls.append(AdvisoryCallRecord(
-                call_id=uuid4().hex,
+                call_id=call_id,
                 request=request,
                 attempt=attempt,
                 input_snapshot=input_snapshot,
                 messages=messages,
+                **audit,
+                normalizations=tuple(contract.normalizations),
                 status="failed",
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc),
@@ -181,6 +214,7 @@ def run_policy_decision_advisory(
                     phase=error.phase,
                     code=error.code,
                     message=str(error),
+                    issues=error.issues,
                     provider_details=error.provider_details,
                 ),
                 retry=retry,
@@ -202,12 +236,24 @@ def run_policy_decision_advisory(
                     else None
                 ),
             ))
+            if pending is None:
+                if error.phase == "schema":
+                    pending = AdvisoryRepair.from_failure(error.raw_text, call_id, error.issues)
+                if pending is None:
+                    wire.retry_after(error)
+                else:
+                    wire.feedback = None
+            elif error.phase != "provider":
+                wire.repair(error.issues or (
+                    ValidationIssue(code=error.code, message="Return complete operations for the listed targets."),
+                ))
             time.sleep(retry.delay_seconds)
             continue
 
         issues = validate_policy_decision_advisory_response(
             advisory_input=input_snapshot,
             response=generation.value,
+            require_verified_cases=True,
         )
         if issues:
             retry = (
@@ -222,11 +268,13 @@ def run_policy_decision_advisory(
             )
 
             calls.append(AdvisoryCallRecord(
-                call_id=uuid4().hex,
+                call_id=call_id,
                 request=request,
                 attempt=attempt,
                 input_snapshot=input_snapshot,
                 messages=messages,
+                **audit,
+                normalizations=tuple(contract.normalizations),
                 status="failed",
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc),
@@ -256,15 +304,23 @@ def run_policy_decision_advisory(
                 delay_seconds=retry.delay_seconds,
                 code="invalid_advisory_response",
             ))
+            if pending is None:
+                pending = AdvisoryRepair.from_failure(generation.raw_text, call_id, issues)
+                if pending is not None:
+                    wire.feedback = None
+            if pending is None or pending.source_call_id != call_id:
+                wire.repair(issues)
             time.sleep(retry.delay_seconds)
             continue
 
         calls.append(AdvisoryCallRecord(
-            call_id=uuid4().hex,
+            call_id=call_id,
             request=request,
             attempt=attempt,
             input_snapshot=input_snapshot,
             messages=messages,
+            **audit,
+            normalizations=tuple(contract.normalizations),
             status="completed",
             started_at=started_at,
             completed_at=datetime.now(timezone.utc),

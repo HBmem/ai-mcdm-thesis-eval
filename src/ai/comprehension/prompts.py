@@ -1,26 +1,47 @@
 from src.ai.comprehension.models import (
+    DCL_CLAIM_KINDS,
     SessionProfileInput,
     SessionUnderstandingInput,
     GroupProfileInput,
     PromptMessage,
 )
-from src.ai.comprehension.serialization import (
-    render_input_json,
+from src.ai.wire import EvidenceCatalog, compact_json
+
+
+SESSION_UNDERSTANDING_PROMPT_VERSION = "session-understanding-v5"
+SESSION_PROFILE_PROMPT_VERSION = "session-profile-v6"
+GROUP_PROFILE_PROMPT_VERSION = "group-profile-v5"
+
+CLAIM_LABEL_PROMPT_VERSIONS = frozenset({
+    SESSION_UNDERSTANDING_PROMPT_VERSION, "session-understanding-v3",
+    SESSION_PROFILE_PROMPT_VERSION, "session-profile-v4",
+    GROUP_PROFILE_PROMPT_VERSION, "group-profile-v3",
+    "session-understanding-v4", "session-profile-v5", "group-profile-v4",
+})
+
+CLAIM_LABEL_RULES = "\n".join(
+    f"- assessment={assessment}: claim_kind={' or '.join(kinds)}"
+    for assessment, kinds in DCL_CLAIM_KINDS.items()
 )
 
 
-SESSION_UNDERSTANDING_PROMPT_VERSION = "session-understanding-v2"
-SESSION_PROFILE_PROMPT_VERSION = "session-profile-v3"
-GROUP_PROFILE_PROMPT_VERSION = "group-profile-v2"
+BOUNDED_INFERENCE_GUIDANCE = f"""
+The available_evidence catalog maps evidence IDs to [object type, object ID,
+field path]. In each evidence array use only the keys, for example ["E1"] if
+E1 is offered and supports the claim. Copy IDs only; never construct a path.
+Diagnostic objects show the supplied summary, which can omit detailed internals.
 
+For every finding, supply claim_kind and confidence. Use fact for an
+explicitly recorded observation, including a deterministic diagnostic result.
+Use inference for a conclusion drawn from evidence. Use conditional when an
+inference depends on a stated assumption. Use these exact label combinations:
+{CLAIM_LABEL_RULES}
 
-BOUNDED_INFERENCE_GUIDANCE = """
-Use supported for a reproducible inference that follows directly from
-supplied evidence. Use conditional when the conclusion depends on a stated
-assumption. Cite the exact available references for all source fields used
-and briefly explain how they support the inference and why it matters.
-Keep the conclusion within the modeled scenario. If the evidence is
-insufficient, identify the gap without filling it with speculation.
+Use high confidence for explicit, unambiguous evidence or direct deductions,
+medium when support depends on a material qualification, and low when
+support is weak. Confidence is limited to the supplied evidence. Cite the
+exact references for all source fields used. Explain the reasoning and why
+it matters, and split facts from their implications when both are needed.
 """.strip()
 
 
@@ -157,6 +178,9 @@ and aggregate rankings or priorities and explain what the difference means
 for interpreting the aggregate. Compare completed sensitivity cases only
 within their documented scope. Describe modeled similarities and differences
 without inferring actual stakeholder agreement, conflict, or motivations.
+Check the supplied dominance, matching-profile, margin, and group-weight
+outlier diagnostics. Prioritize their material findings, and use limitations
+to explain checks that could not be evaluated.
 
 When aggregate priorities or rankings are unavailable,
 return an insufficient_evidence finding in the required
@@ -217,6 +241,8 @@ calls by comparing score margins, or explain what the two leading alternatives
 trade off using their recorded criterion values and directions. A small score
 gap describes baseline separation; ranking instability requires applicable
 sensitivity evidence.
+When available, use the matching-profile diagnostic to qualify the meaning of
+participant counts. Matching judgment matrices do not establish their origin.
 
 Do not infer why the group holds a modeled preference. Do not treat an aggregate
 group result as evidence of unanimity or population representativeness.
@@ -225,8 +251,11 @@ group result as evidence of unanimity or population representativeness.
 
 def build_session_understanding_messages(
     snapshot: SessionUnderstandingInput,
+    payload: str | None = None,
+    short: bool = False,
 ) -> tuple[PromptMessage, ...]:
-    payload = render_input_json(snapshot)
+    if payload is None:
+        payload = compact_json(EvidenceCatalog(snapshot.available_evidence).project(snapshot, "compact")[0])
 
     return (
         PromptMessage(
@@ -238,7 +267,7 @@ def build_session_understanding_messages(
         PromptMessage(
             role="user",
             content=(
-                f"{SESSION_UNDERSTANDING_TASK}\n\n"
+                f"{SESSION_UNDERSTANDING_SHORT_TASK if short else SESSION_UNDERSTANDING_TASK}\n\n"
                 "INPUT_SNAPSHOT:\n"
                 f"{payload}"
             ),
@@ -248,8 +277,11 @@ def build_session_understanding_messages(
 
 def build_group_profile_messages(
     snapshot: GroupProfileInput,
+    payload: str | None = None,
+    short: bool = False,
 ) -> tuple[PromptMessage, ...]:
-    payload = render_input_json(snapshot)
+    if payload is None:
+        payload = compact_json(EvidenceCatalog(snapshot.available_evidence).project(snapshot, "compact")[0])
 
     return (
         PromptMessage(
@@ -259,7 +291,7 @@ def build_group_profile_messages(
         PromptMessage(
             role="user",
             content=(
-                f"{GROUP_PROFILE_TASK}\n\n"
+                f"{GROUP_PROFILE_SHORT_TASK if short else GROUP_PROFILE_TASK}\n\n"
                 "INPUT_SNAPSHOT:\n"
                 f"{payload}"
             ),
@@ -268,8 +300,11 @@ def build_group_profile_messages(
 
 def build_session_profile_messages(
     snapshot: SessionProfileInput,
+    payload: str | None = None,
+    short: bool = False,
 ) -> tuple[PromptMessage, ...]:
-    payload = render_input_json(snapshot)
+    if payload is None:
+        payload = compact_json(EvidenceCatalog(snapshot.available_evidence).project(snapshot, "compact")[0])
 
     return (
         PromptMessage(
@@ -279,9 +314,27 @@ def build_session_profile_messages(
         PromptMessage(
             role="user",
             content=(
-                f"{SESSION_PROFILE_TASK}\n\n"
+                f"{SESSION_PROFILE_SHORT_TASK if short else SESSION_PROFILE_TASK}\n\n"
                 "INPUT_SNAPSHOT:\n"
                 f"{payload}"
             ),
         ),
     )
+
+
+SESSION_UNDERSTANDING_SHORT_TASK = (
+    "Fill every response category with a concise finding about the supplied scenario. "
+    "Use insufficient_evidence for missing information. Include one decision-relevant "
+    "inference if supported, checking objective-to-criterion mappings."
+)
+GROUP_PROFILE_SHORT_TASK = (
+    "Explain this group's priorities, ranking, and representation. Give one material "
+    "inference if supported. Use only displayed diagnostics and summarize their most "
+    "material result. Describe evidence gaps in limitations. Keep findings to one sentence."
+)
+SESSION_PROFILE_SHORT_TASK = (
+    "Explain aggregate priorities and ranking, material group comparisons, and limitations. "
+    "Cover agreement, influence, and robustness only for applicable displayed diagnostics. "
+    "Identify missing group profiles and evidence. Include one supported decision-relevant "
+    "inference if possible. Keep findings to one sentence."
+)

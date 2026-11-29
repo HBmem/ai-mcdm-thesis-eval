@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from src.ai.comprehension.models import ContentReview, EvidenceReference
-from src.ai.models.analysis import Record
+from src.ai.models.analysis import LabeledClaim, Record
 from src.ai.reporting.models import DataExplanationReport, DataExplanationReportingInput
 
 
@@ -22,7 +22,7 @@ ImprovementCategory = Literal[
 ]
 
 
-class EvaluatedConfiguration(Record):
+class EvaluatedConfiguration(LabeledClaim):
     status: Literal["evaluated"]
     configuration: str = Field(min_length=1)
     observed_consequence: str = Field(min_length=1)
@@ -34,7 +34,7 @@ class EvaluatedConfiguration(Record):
     limitations: tuple[str, ...] = Field(min_length=1)
 
 
-class ProposedConfiguration(Record):
+class ProposedConfiguration(LabeledClaim):
     status: Literal["proposed"]
     configuration: str = Field(min_length=1)
     question_to_evaluate: str = Field(min_length=1)
@@ -49,7 +49,7 @@ ConditionalAlternative = Annotated[
 ]
 
 
-class ImprovementProposal(Record):
+class ImprovementProposal(LabeledClaim):
     category: ImprovementCategory
     issue: str = Field(min_length=1)
     evidence: tuple[EvidenceReference, ...] = Field(min_length=1)

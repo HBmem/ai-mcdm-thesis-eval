@@ -9,6 +9,7 @@ from src.ai.comprehension.context import (
     resolve_evidence,
 )
 from src.ai.comprehension.models import (
+    DCL_CLAIM_KINDS,
     DCLStageInput,
     DCLStageResponse,
     EvidenceReference,
@@ -136,6 +137,8 @@ def validate_available_evidence(
 def validate_response_evidence(
     snapshot: DCLStageInput,
     response: DCLStageResponse,
+    *,
+    require_claim_labels: bool = True,
 ) -> ReferenceValidationResult:
     """Validate model citations against the allowlist and snapshot."""
     findings = extract_findings(response)
@@ -147,6 +150,14 @@ def validate_response_evidence(
     }
 
     for finding in findings:
+        allowed_kinds = DCL_CLAIM_KINDS[finding.draft.assessment]
+        label_error = finding.draft.label_error(allowed_kinds, required=require_claim_labels)
+        if label_error:
+            issues.append(ValidationIssue(
+                code="invalid_claim_label",
+                message=label_error,
+                response_path=finding.response_path,
+            ))
         for index, reference in enumerate(
             finding.draft.evidence
         ):

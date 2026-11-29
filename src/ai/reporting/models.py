@@ -13,7 +13,7 @@ from src.ai.comprehension.models import (
     Uncertainty,
     ProcessingContext,
 )
-from src.ai.models.analysis import Record
+from src.ai.models.analysis import LabeledClaim, Record
 from src.mcdm.models.domain import Alternative, Criterion
 
 
@@ -235,7 +235,7 @@ class DataExplanationReportingInput(Record):
         return self
 
 
-class ReportClaim(Record):
+class ReportClaim(LabeledClaim):
     claim_type: ReportClaimType
     statement: str = Field(min_length=1)
 
@@ -248,6 +248,11 @@ class ReportClaim(Record):
     assumptions: tuple[str, ...] = ()
     uncertainties: tuple[Uncertainty, ...] = ()
     caveats: tuple[str, ...] = ()
+    verification_needed: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="For a hypothesis, the evidence or evaluation that would test it.",
+    )
 
     @model_validator(mode="after")
     def validate_claim(self) -> Self:

@@ -23,6 +23,7 @@ from src.ai.comprehension.models import (
     SessionUnderstandingInput,
 )
 from src.experiments.results import RunResult
+from src.ai.wire import DIAGNOSTIC_SUMMARY_FIELDS
 from src.mcdm.models.domain import (
     Alternative,
     Criterion,
@@ -516,8 +517,22 @@ def _session_profile_evidence(
                     field_path=(field_name,),
                 )
             )
+        references.extend(_diagnostic_summary_evidence(diagnostic))
 
     return tuple(references)
+
+
+def _diagnostic_summary_evidence(diagnostic: DiagnosticContext) -> tuple[EvidenceReference, ...]:
+    if diagnostic.status != "completed" or not isinstance(diagnostic.result, dict):
+        return ()
+    return tuple(
+        EvidenceReference(
+            object_type="diagnostic",
+            object_id=diagnostic.diagnostic_id,
+            field_path=("result", key),
+        )
+        for key in sorted(DIAGNOSTIC_SUMMARY_FIELDS.intersection(diagnostic.result))
+    )
 
 
 def _group_calculations(
@@ -629,6 +644,7 @@ def _group_profile_evidence(
                 field_path=("limitations",),
             ),
         ))
+        references.extend(_diagnostic_summary_evidence(diagnostic))
 
     return tuple(references)
 

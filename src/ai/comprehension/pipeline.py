@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from collections.abc import Callable
 import time
 from typing import Generic, TypeVar
 from uuid import uuid4, uuid5, NAMESPACE_URL
 
 from src.ai.backend import BackendCallError, StructuredAIBackend, StructuredGeneration
 from src.ai.comprehension.models import (
+    DCL_CLAIM_KINDS,
     DCLCallError,
     DCLCallRecord,
     DCLRequestMetadata,
@@ -26,6 +28,7 @@ from src.ai.comprehension.models import (
 )
 from src.ai.comprehension.progress import DCLCallProgress, DCLProgressCallback
 from src.ai.comprehension.prompts import (
+    CLAIM_LABEL_PROMPT_VERSIONS,
     SESSION_PROFILE_PROMPT_VERSION,
     SESSION_UNDERSTANDING_PROMPT_VERSION,
     GROUP_PROFILE_PROMPT_VERSION,
@@ -37,6 +40,7 @@ from src.ai.comprehension.serialization import hash_input_snapshot
 from src.ai.comprehension.validation import materialize_validated_findings, validate_available_evidence, validate_response_evidence
 from src.ai.models.analysis import Record
 from src.ai.retry import choose_retry_delay
+from src.ai.wire import StageWire
 
 
 ResponseT = TypeVar("ResponseT", bound=Record)
@@ -97,10 +101,11 @@ class DCLStageOutcome(Generic[ResponseT]):
         reference_validation = validate_response_evidence(
             final_call.input_snapshot,
             parsed_response,
+            require_claim_labels=final_call.request.prompt_version in CLAIM_LABEL_PROMPT_VERSIONS,
         )
 
         if not reference_validation.valid:
-            raise ValueError("A successful outcome cannot contain findings with invalid evidence references.")
+            raise ValueError("A successful outcome cannot contain invalid findings.")
 
         # Reconstruct the canonical findings from the response. This verifies IDs, paths, drafts, validation status, completeness, and deterministic ordering.
         expected_findings = materialize_validated_findings(
@@ -120,7 +125,7 @@ def run_dcl_stage(
     backend: StructuredAIBackend,
     request: DCLRequestMetadata,
     input_snapshot: DCLStageInput,
-    messages: tuple[PromptMessage, ...],
+    build_messages: Callable[[str, bool], tuple[PromptMessage, ...]],
     response_model: type[ResponseT],
     max_retries: int,
     retry_base_seconds: float,
@@ -180,15 +185,16 @@ def run_dcl_stage(
     
     calls: list[DCLCallRecord] = []
 
-    backend_messages = tuple(
-        {
-            "role": message.role,
-            "content": message.content,
-        }
-        for message in messages
+    wire = StageWire(
+        snapshot=input_snapshot, references=input_snapshot.available_evidence,
+        build_messages=build_messages, model=response_model,
+        claim_rules={"InterpretationDraft": DCL_CLAIM_KINDS},
+        selectors={"InterpretationDraft": "assessment"},
     )
 
     for attempt in range(1, max_retries + 2):
+        attempt_messages, contract = wire.attempt()
+        audit = {"provider_schema_hash": contract.fingerprint, "projection_tier": wire.tier}
         emit(DCLCallProgress(
             stage=request.stage,
             group_id=request.group_id,
@@ -201,8 +207,9 @@ def run_dcl_stage(
 
         try:
             generation = backend.generate_structured(
-                messages=backend_messages,
+                messages=tuple(message.model_dump() for message in attempt_messages),
                 response_model=response_model,
+                contract=contract,
             )
         except BackendCallError as error:
             can_retry = (
@@ -227,7 +234,9 @@ def run_dcl_stage(
                     request=request,
                     attempt=attempt,
                     input_snapshot=input_snapshot,
-                    messages=messages,
+                    messages=attempt_messages,
+                    **audit,
+                    normalizations=tuple(contract.normalizations),
                     status="failed",
                     started_at=started_at,
                     completed_at=datetime.now(timezone.utc),
@@ -238,6 +247,7 @@ def run_dcl_stage(
                         phase=error.phase,
                         code=error.code,
                         message=str(error),
+                        issues=error.issues,
                         provider_details=error.provider_details,
                     ),
                     retry=retry,
@@ -266,6 +276,7 @@ def run_dcl_stage(
                 ),
             ))
 
+            wire.retry_after(error)
             time.sleep(retry.delay_seconds)
             continue
 
@@ -275,6 +286,20 @@ def run_dcl_stage(
         )
 
         if not reference_validation.valid:
+            issue_codes = {issue.code for issue in reference_validation.issues}
+            if issue_codes == {"invalid_claim_label"}:
+                error_phase = "validation"
+                error_code = "invalid_claim_labels"
+                error_message = "The structured response contains missing or invalid claim labels."
+            elif "invalid_claim_label" in issue_codes:
+                error_phase = "validation"
+                error_code = "invalid_dcl_response"
+                error_message = "The structured response contains invalid claim labels and evidence references."
+            else:
+                error_phase = "references"
+                error_code = "invalid_evidence_references"
+                error_message = "The structured response contains invalid evidence references."
+
             can_retry = attempt <= max_retries
 
             retry = (
@@ -293,7 +318,9 @@ def run_dcl_stage(
                     request=request,
                     attempt=attempt,
                     input_snapshot=input_snapshot,
-                    messages=messages,
+                    messages=attempt_messages,
+                    **audit,
+                    normalizations=tuple(contract.normalizations),
                     status="failed",
                     started_at=started_at,
                     completed_at=datetime.now(timezone.utc),
@@ -306,24 +333,14 @@ def run_dcl_stage(
                     parsed_response=None,
 
                     error=DCLCallError(
-                        phase="references",
-                        code="invalid_evidence_references",
-                        message=(
-                            "The structured response contains "
-                            "invalid evidence references."
-                        ),
+                        phase=error_phase,
+                        code=error_code,
+                        message=error_message,
                         issues=reference_validation.issues,
                     ),
                     retry=retry,
                 )
             )
-
-            if attempt > max_retries:
-                return DCLStageOutcome(
-                    generation=None,
-                    calls=tuple(calls),
-                    findings=(),
-                )
 
             if retry is None:
                 return DCLStageOutcome(
@@ -339,10 +356,11 @@ def run_dcl_stage(
                 max_attempts=max_retries + 1,
                 state="retry_wait",
                 delay_seconds=retry.delay_seconds,
-                code="invalid_evidence_references",
+                code=error_code,
                 limit_source=None,
             ))
 
+            wire.repair(reference_validation.issues)
             time.sleep(retry.delay_seconds)
             continue
 
@@ -357,7 +375,9 @@ def run_dcl_stage(
                 request=request,
                 attempt=attempt,
                 input_snapshot=input_snapshot,
-                messages=messages,
+                messages=attempt_messages,
+                **audit,
+                normalizations=tuple(contract.normalizations),
                 status="completed",
                 started_at=started_at,
                 completed_at=datetime.now(timezone.utc),
@@ -418,15 +438,11 @@ def run_session_understanding_stage(
             "supplied input snapshot."
         )
 
-    messages = build_session_understanding_messages(
-        input_snapshot
-    )
-
     return run_dcl_stage(
         backend=backend,
         request=request,
         input_snapshot=input_snapshot,
-        messages=messages,
+        build_messages=lambda payload, short: build_session_understanding_messages(input_snapshot, payload, short),
         response_model=(
             SessionUnderstandingResponse
         ),
@@ -528,13 +544,11 @@ def run_group_profile_stage(
     if request.input_hash != actual_hash:
         raise ValueError("Request input hash does not match the supplied input snapshot.")
 
-    messages = build_group_profile_messages(input_snapshot)
-
     return run_dcl_stage(
         backend=backend,
         request=request,
         input_snapshot=input_snapshot,
-        messages=messages,
+        build_messages=lambda payload, short: build_group_profile_messages(input_snapshot, payload, short),
         response_model=GroupProfileResponse,
         max_retries=max_retries,
         retry_base_seconds=retry_base_seconds,
@@ -644,15 +658,11 @@ def run_session_profile_stage(
             "supplied input snapshot."
         )
 
-    messages = build_session_profile_messages(
-        input_snapshot
-    )
-
     return run_dcl_stage(
         backend=backend,
         request=request,
         input_snapshot=input_snapshot,
-        messages=messages,
+        build_messages=lambda payload, short: build_session_profile_messages(input_snapshot, payload, short),
         response_model=SessionProfileResponse,
         max_retries=max_retries,
         retry_base_seconds=retry_base_seconds,

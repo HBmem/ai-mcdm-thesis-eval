@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from itertools import combinations
 from numbers import Real
 from typing import Mapping, TYPE_CHECKING
 
 import numpy as np
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from scipy.stats import kendalltau, spearmanr
 from statistics import fmean, pstdev
 
@@ -80,6 +81,135 @@ _CONSISTENCY_CONFIG_ADAPTER = TypeAdapter(
 
 class DiagnosticNotEvaluableError(ValueError):
     """The input is valid, but insufficient for this diagnostic."""
+
+
+def calculate_pareto_dominance(session: DecisionSession) -> dict[str, JsonValue]:
+    """Compare the supplied alternatives on all resolved criteria."""
+    criteria = session.criteria
+    values = {
+        alternative.id: {item.criterion_id: item.value for item in alternative.criterion_values}
+        for alternative in session.alternatives
+    }
+    if len(values) < 2 or not criteria or any(
+        criterion.id not in row or not math.isfinite(row[criterion.id])
+        for row in values.values()
+        for criterion in criteria
+    ):
+        raise DiagnosticNotEvaluableError("Dominance requires two alternatives and complete finite criterion values.")
+
+    signs = {criterion.id: 1 if criterion.direction == "max" else -1 for criterion in criteria}
+    pairs = []
+    for first_id, second_id in combinations(values, 2):
+        first, second = values[first_id], values[second_id]
+        comparisons = [
+            (sign * first[criterion_id], sign * second[criterion_id])
+            for criterion_id, sign in signs.items()
+        ]
+        first_better = any(left > right for left, right in comparisons)
+        second_better = any(left < right for left, right in comparisons)
+        if first_better == second_better:
+            continue
+        better_id, worse_id = (first_id, second_id) if first_better else (second_id, first_id)
+        pairs.append({
+            "dominating_alternative_id": better_id,
+            "dominated_alternative_id": worse_id,
+            "criteria": [
+                {
+                    "criterion_id": criterion.id,
+                    "direction": criterion.direction.value,
+                    "dominating_value": values[better_id][criterion.id],
+                    "dominated_value": values[worse_id][criterion.id],
+                }
+                for criterion in criteria
+            ],
+        })
+
+    return {
+        "criterion_ids": [criterion.id for criterion in criteria],
+        "alternative_count": len(values),
+        "dominance_pairs": pairs,
+    }
+
+
+def calculate_participant_profile_counts(result: RunResult) -> dict[str, dict[str, JsonValue]]:
+    """Count exact stored judgment matrices separately for each evaluated group."""
+    profiles_by_group = {group.entity_id: Counter() for group in result.mcdm.groups}
+    for participant in result.mcdm.participants:
+        matrix = tuple(tuple(row) for row in participant.pairwise_matrix)
+        profiles_by_group[participant.metadata.group_id][matrix] += 1
+
+    return {
+        group_id: {
+            "participant_count": profiles.total(),
+            "unique_profile_count": len(profiles),
+            "multiplicities": sorted(profiles.values(), reverse=True),
+        }
+        for group_id, profiles in profiles_by_group.items()
+    }
+
+
+def calculate_group_weight_outliers(
+    groups: tuple[EntityCalculation, ...],
+    criterion_ids: tuple[str, ...],
+) -> dict[str, JsonValue]:
+    """Screen comparable applied weights with per-criterion Tukey fences."""
+    by_criteria: dict[frozenset[str], list[EntityCalculation]] = {}
+    for group in groups:
+        weights = group.metadata.applied_criterion_weights
+        if weights:
+            by_criteria.setdefault(frozenset(weights), []).append(group)
+
+    covered_criteria = set().union(*by_criteria)
+    assessments = [
+        {
+            "criterion_id": criterion_id,
+            "ranking_criterion_ids": [],
+            "group_ids": [],
+            "status": "not_evaluable",
+            "reason": "fewer_than_five_comparable_groups",
+        }
+        for criterion_id in criterion_ids
+        if criterion_id not in covered_criteria
+    ]
+    for active_ids, cohort in by_criteria.items():
+        cohort_ids = [criterion_id for criterion_id in criterion_ids if criterion_id in active_ids]
+        for criterion_id in cohort_ids:
+            weights = {
+                group.entity_id: group.metadata.applied_criterion_weights[criterion_id]
+                for group in cohort
+            }
+            assessment = {
+                "criterion_id": criterion_id,
+                "ranking_criterion_ids": cohort_ids,
+                "group_ids": list(weights),
+            }
+            if len(weights) < 5:
+                assessments.append({
+                    **assessment, "status": "not_evaluable", "reason": "fewer_than_five_comparable_groups",
+                })
+                continue
+
+            q1, q3 = map(float, np.quantile(list(weights.values()), (0.25, 0.75), method="linear"))
+            iqr = q3 - q1
+            if iqr == 0:
+                assessments.append({**assessment, "status": "not_evaluable", "reason": "zero_iqr"})
+                continue
+
+            lower, upper = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+            assessments.append({
+                **assessment,
+                "status": "completed",
+                "q1": q1,
+                "q3": q3,
+                "lower_fence": lower,
+                "upper_fence": upper,
+                "outliers": [
+                    {"group_id": group_id, "weight": weight}
+                    for group_id, weight in weights.items()
+                    if weight < lower or weight > upper
+                ],
+            })
+    return {"criterion_assessments": assessments}
 
 
 def _validated_tie_atol(tie_atol: float) -> float:

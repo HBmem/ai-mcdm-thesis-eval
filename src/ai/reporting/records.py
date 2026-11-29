@@ -21,6 +21,7 @@ from src.ai.reporting.models import (
     DataExplanationReport,
     DataExplanationReportingInput,
 )
+from src.ai.reporting.prompts import REPORTING_LABEL_PROMPT_VERSIONS, REPORTING_VERIFIED_PROMPT_VERSIONS
 from src.ai.reporting.serialization import (
     hash_reporting_input,
 )
@@ -127,6 +128,12 @@ class ReportingCallRecord(Record):
 
     input_snapshot: DataExplanationReportingInput
     messages: tuple[PromptMessage, ...] = ()
+    provider_schema_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None)
+    projection_tier: Literal["compact", "short"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    attempt_mode: Literal["full", "claim_repair"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    repair_source_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    repair_targets: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    normalizations: tuple[ValidationIssue, ...] = Field(default=(), exclude_if=lambda value: not value)
 
     status: Literal["completed", "failed"]
 
@@ -152,6 +159,12 @@ class ReportingCallRecord(Record):
             raise ValueError(
                 "Call completion cannot precede its start."
             )
+
+        if self.attempt_mode == "claim_repair":
+            if not self.repair_source_call_id or not self.repair_targets:
+                raise ValueError("A claim repair requires a source call and targets.")
+        elif self.repair_source_call_id is not None or self.repair_targets:
+            raise ValueError("Only claim repairs can carry a source call and targets.")
 
         if self.status == "failed":
             if self.error is None:
@@ -195,6 +208,9 @@ class ReportingCallRecord(Record):
         validation = validate_report_response(
             reporting_input=self.input_snapshot,
             report=self.parsed_response,
+            require_claim_labels=self.request.prompt_version in REPORTING_LABEL_PROMPT_VERSIONS,
+            require_primary_diagnostic=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
+            require_headlines=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
         )
 
         if not validation.valid:
@@ -245,6 +261,9 @@ class DataExplanationReportArtifact(Record):
         validation = validate_report_response(
             reporting_input=self.input_snapshot,
             report=self.report,
+            require_claim_labels=self.request.prompt_version in REPORTING_LABEL_PROMPT_VERSIONS,
+            require_primary_diagnostic=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
+            require_headlines=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
         )
 
         if not validation.valid:

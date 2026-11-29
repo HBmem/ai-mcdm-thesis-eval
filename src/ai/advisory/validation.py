@@ -5,22 +5,43 @@ from src.ai.advisory.models import (
 from src.ai.comprehension.context import EvidenceResolutionError
 from src.ai.comprehension.models import ValidationIssue
 from src.ai.reporting.context import resolve_reporting_evidence
+from src.ai.advisory.cases import CRITERION_REMOVAL_METHOD, evaluated_case_catalog, evidence_matches_case
+
+
+ADVISORY_IMPROVEMENT_KINDS = ("fact", "inference", "evidence_gap")
+ADVISORY_CONFIGURATION_KINDS = {"evaluated": ("fact",), "proposed": ("hypothesis",)}
 
 
 def validate_policy_decision_advisory_response(
     *,
     advisory_input: PolicyDecisionAdvisoryInput,
     response: PolicyDecisionAdvisoryResponse,
+    require_claim_labels: bool = True,
+    require_verified_cases: bool = False,
 ) -> tuple[ValidationIssue, ...]:
     snapshot = advisory_input.evidence_snapshot
     offered = {ref.identity() for ref in snapshot.available_evidence}
     diagnostics = {item.diagnostic_id: item for item in snapshot.diagnostics}
+    diagnostic_entities = {key: diagnostic.entity_ids for key, diagnostic in diagnostics.items()}
+    catalog = (
+        {case.identity: case for case in evaluated_case_catalog(advisory_input).values()}
+        if require_verified_cases else {}
+    )
     issues: list[ValidationIssue] = []
 
     def check_citations(evidence, path: tuple[str | int, ...]) -> None:
+        seen = set()
         for index, ref in enumerate(evidence):
             ref_path = (*path, index)
-            if ref.identity() not in offered:
+            identity = ref.identity()
+            if require_verified_cases and identity in seen:
+                issues.append(ValidationIssue(
+                    code="duplicate_advisory_evidence",
+                    message="Canonical advisory citations must be unique within each item.",
+                    response_path=ref_path,
+                ))
+            seen.add(identity)
+            if identity not in offered:
                 issues.append(ValidationIssue(
                     code="unoffered_advisory_evidence",
                     message="Evidence reference was not offered.",
@@ -38,14 +59,68 @@ def validate_policy_decision_advisory_response(
                 ))
 
     for index, improvement in enumerate(response.improvements):
-        check_citations(improvement.evidence, ("improvements", index, "evidence"))
+        path = ("improvements", index)
+        label_error = improvement.label_error(
+            ADVISORY_IMPROVEMENT_KINDS, required=require_claim_labels,
+        )
+        if label_error:
+            issues.append(ValidationIssue(
+                code="invalid_claim_label",
+                message=label_error,
+                response_path=path,
+            ))
+        check_citations(improvement.evidence, (*path, "evidence"))
 
     for index, alternative in enumerate(response.conditional_alternatives):
         base_path = ("conditional_alternatives", index)
         diagnostic_path = (*base_path, "diagnostic_id")
         check_citations(alternative.evidence, (*base_path, "evidence"))
+        label_error = alternative.label_error(
+            ADVISORY_CONFIGURATION_KINDS[alternative.status],
+            required=require_claim_labels,
+        )
+        if label_error:
+            issues.append(ValidationIssue(
+                code="invalid_claim_label",
+                message=label_error,
+                response_path=base_path,
+            ))
 
         if alternative.status != "evaluated":
+            if (require_claim_labels or alternative.claim_kind is not None) and (
+                not alternative.question_to_evaluate.strip() or not alternative.evaluation_needed.strip()
+            ):
+                issues.append(ValidationIssue(
+                    code="invalid_advisory_hypothesis",
+                    message="Proposals require a testable question and an evaluation step.",
+                    response_path=base_path,
+                ))
+            continue
+
+        if require_verified_cases:
+            key = (alternative.diagnostic_id, alternative.entity_id, alternative.removed_criterion_id)
+            case = catalog.get(key)
+            if case is None:
+                issues.append(ValidationIssue(
+                    code="ineligible_advisory_case",
+                    message="Select a case from the completed criterion-removal catalog.",
+                    response_path=base_path,
+                ))
+                continue
+            supplementary = alternative.evidence[1:]
+            if alternative != case.materialize(supplementary):
+                issues.append(ValidationIssue(
+                    code="advisory_case_binding_mismatch",
+                    message="Evaluated fields and the primary citation must match the recorded case.",
+                    response_path=base_path,
+                ))
+            for offset, ref in enumerate(supplementary, start=1):
+                if ref == case.reference or not evidence_matches_case(ref, alternative.entity_id, diagnostic_entities):
+                    issues.append(ValidationIssue(
+                        code="advisory_evidence_scope_mismatch",
+                        message="Use supplementary evidence scoped to the selected entity or shared scenario context.",
+                        response_path=(*base_path, "evidence", offset),
+                    ))
             continue
 
         diagnostic = diagnostics.get(alternative.diagnostic_id)
@@ -78,7 +153,7 @@ def validate_policy_decision_advisory_response(
             ))
             guards_passed = False
 
-        if diagnostic.method != "one_at_a_time_ranking_criterion_removal_v1":
+        if diagnostic.method != CRITERION_REMOVAL_METHOD:
             issues.append(ValidationIssue(
                 code="unsupported_advisory_diagnostic_method",
                 message="Diagnostic method is not supported for evaluated configurations.",

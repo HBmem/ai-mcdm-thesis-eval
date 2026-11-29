@@ -10,7 +10,7 @@ from openai import OpenAI, APITimeoutError, APIConnectionError, APIError, APISta
 from pydantic import BaseModel, Field, AwareDatetime, ValidationError, JsonValue
 
 from src.ai.config import AIConfig, AIProvider
-from src.ai.models.analysis import Record
+from src.ai.models.analysis import Record, ValidationIssue
 
 
 DIAGNOSTIC_RESPONSE_HEADERS = frozenset({
@@ -131,6 +131,7 @@ class BackendCallError(RuntimeError):
         raw_text: str | None = None,
         receipt: BackendReceipt | None = None,
         provider_details: ProviderErrorDetails | None = None,
+        issues: tuple[ValidationIssue, ...] = (),
     ) -> None:
         super().__init__(message)
         self.phase = phase
@@ -139,6 +140,34 @@ class BackendCallError(RuntimeError):
         self.raw_text = raw_text
         self.receipt = receipt
         self.provider_details = provider_details
+        self.issues = issues
+
+
+class WireValidationError(ValueError):
+    def __init__(self, issues: tuple[ValidationIssue, ...]) -> None:
+        super().__init__("The provider response violated the wire contract.")
+        self.issues = issues
+
+
+class StructuredResponseContract(Protocol):
+    schema: dict
+
+    def decode(self, payload: object) -> object: ...
+
+
+def schema_issues(error: ValidationError) -> tuple[ValidationIssue, ...]:
+    return tuple(
+        ValidationIssue(
+            code=issue["type"],
+            message={
+                "missing": "Supply the required field.",
+                "extra_forbidden": "Remove the unexpected field.",
+                "value_error": "This value violates the response contract. Check the field and related requirements.",
+            }.get(issue["type"], "Use the type or allowed value declared in the response schema."),
+            response_path=tuple(issue["loc"]),
+        )
+        for issue in error.errors(include_input=False, include_context=False, include_url=False)[:30]
+    )
 
 
 class AIMessage(TypedDict):
@@ -169,6 +198,7 @@ class StructuredAIBackend(Protocol):
         *,
         messages: tuple[AIMessage, ...],
         response_model: type[ResponseT],
+        contract: StructuredResponseContract | None = None,
     ) -> StructuredGeneration[ResponseT]:
         ...
 
@@ -183,11 +213,12 @@ class OpenAICompatibleBackend:
         *,
         messages: tuple[AIMessage, ...],
         response_model: type[ResponseT],
+        contract: StructuredResponseContract | None = None,
     ) -> StructuredGeneration[ResponseT]:
         request = {
             "model": self.config.model,
             "messages": [dict(message) for message in messages],
-            "response_format": _response_format(response_model),
+            "response_format": _response_format(response_model, contract=contract),
             "stream": False,
             "timeout": self.config.timeout,
         }
@@ -332,6 +363,8 @@ class OpenAICompatibleBackend:
                 receipt=receipt,
             )
 
+        raw_text = getattr(message, "content", None)
+
         # Only "stop" indicates a complete structured response.
         if finish_reason != "stop":
             retryable = finish_reason == "length"
@@ -344,10 +377,9 @@ class OpenAICompatibleBackend:
                     "response."
                 ),
                 retryable=retryable,
+                raw_text=raw_text if isinstance(raw_text, str) else None,
                 receipt=receipt,
             )
-
-        raw_text = getattr(message, "content", None)
 
         if not isinstance(raw_text, str):
             raise BackendCallError(
@@ -376,7 +408,7 @@ class OpenAICompatibleBackend:
 
         # First distinguish syntactically invalid JSON from valid JSON that does not satisfy the requested schema.
         try:
-            json.loads(raw_text)
+            payload = json.loads(raw_text)
         except json.JSONDecodeError:
             raise BackendCallError(
                 phase="parsing",
@@ -389,8 +421,9 @@ class OpenAICompatibleBackend:
 
         # Validate from the original JSON string. In strict Pydantic models, JSON arrays can correctly become tuple fields here.
         try:
-            value = response_model.model_validate_json(raw_text)
-        except ValidationError:
+            canonical_text = raw_text if contract is None else json.dumps(contract.decode(payload))
+            value = response_model.model_validate_json(canonical_text)
+        except (ValidationError, WireValidationError) as error:
             raise BackendCallError(
                 phase="schema",
                 code="schema_validation_failed",
@@ -401,6 +434,7 @@ class OpenAICompatibleBackend:
                 retryable=True,
                 raw_text=raw_text,
                 receipt=receipt,
+                issues=error.issues if isinstance(error, WireValidationError) else schema_issues(error),
             ) from None
 
         return StructuredGeneration(
@@ -411,13 +445,14 @@ class OpenAICompatibleBackend:
 
 def _response_format(
     response_model: type[ResponseT],
+    *,
+    contract: StructuredResponseContract | None = None,
 ) -> dict[str, object]:
     return {
         "type": "json_schema",
         "json_schema": {
             "name": response_model.__name__,
             "strict": True,
-            "schema": response_model.model_json_schema(),
+            "schema": response_model.model_json_schema() if contract is None else contract.schema,
         },
     }
-

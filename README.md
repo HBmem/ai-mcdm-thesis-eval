@@ -50,6 +50,37 @@ The dashboard only reads saved results. Filters never run experiments. Its views
 status/assertions, experimental variables, intermediate calculations, baseline
 comparisons/sensitivity plots, individual AI calls, and provenance/downloads.
 
+## Compare AI models on AI00
+
+The AI stages give providers short evidence IDs and store resolved references in
+validated artifacts. The input snapshot is the full canonical source. The saved
+messages show the compact provider view and any retry feedback. Each call also
+records its projection tier, response-schema hash, and provider receipt.
+
+For a future live comparison, use the same checkout, dependencies, provider,
+timeout, and retry settings for both models. These commands make paid provider
+calls and write separate result batches:
+
+```bash
+AI_PROVIDER=openrouter AI_MODEL=openai/gpt-oss-120b AI_MAX_RETRIES=2 \
+  .venv/bin/python main.py run --ai --experiments experiments-ai --scenario AI00/control --output results/compare-gpt-oss
+AI_PROVIDER=openrouter AI_MODEL=deepseek/deepseek-v4.1-flash-1017 AI_MAX_RETRIES=2 \
+  .venv/bin/python main.py run --ai --experiments experiments-ai --scenario AI00/control --output results/compare-deepseek
+```
+
+Compare the resolved numerical inputs and prompt versions before comparing
+outcomes. For each stage, count first-attempt successes, successes after retry,
+exhausted stages, and blocked stages separately. Group failures by error code
+and sum receipt input/output tokens across attempts, marking missing usage as
+unknown. Read the reporting and advisory status even when there are zero calls.
+
+For a controlled stage-level comparison, load the same typed `input_snapshot`
+from a completed or failed call in both tests, then create a fresh request with
+the current prompt version and invoke that stage with each configured backend.
+Check that the two initial message payloads and schema hashes match. End-to-end
+runs share the numerical baseline, while downstream snapshots can differ because
+they carry earlier model findings.
+
 ## Input schemas and variations
 
 Schema `1.0` preserves the existing codes `-4…4`: code `4` represents ratio `9`.
