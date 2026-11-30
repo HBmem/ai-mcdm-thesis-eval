@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -37,10 +38,11 @@ from src.ai.reporting.serialization import (
 )
 from src.ai.reporting.validation import (
     REPORT_CLAIM_KINDS,
+    reduce_invalid_report,
     validate_report_response,
 )
 from src.ai.retry import choose_retry_delay
-from src.ai.reporting.wire import ClaimRepair, ReportingWire
+from src.ai.reporting.wire import ClaimRepair, RepairContract, ReportingWire
 from src.ai.models.analysis import ValidationIssue
 
 
@@ -371,9 +373,23 @@ def run_data_explanation_reporting(
             reporting_input=input_snapshot,
             report=generation.value,
             require_primary_diagnostic=True,
+            stakeholder_prose=True,
         )
 
-        if not validation.valid:
+        reduced = None
+        if not validation.valid and attempt > max_retries:
+            reduced = reduce_invalid_report(input_snapshot, generation.value, validation.issues)
+            if reduced is not None:
+                contract.normalizations.extend(
+                    ValidationIssue(
+                        code="invalid_report_content_omitted",
+                        message=f"Rejected content replaced or omitted in the abbreviated report ({issue.code}).",
+                        response_path=issue.response_path,
+                    )
+                    for issue in validation.issues
+                )
+
+        if not validation.valid and reduced is None:
             can_retry = attempt <= max_retries
 
             retry = (
@@ -433,19 +449,30 @@ def run_data_explanation_reporting(
                 )
             )
 
-            if pending is None:
+            if isinstance(contract, RepairContract):
+                # Validation paths refer to the merged report, not the original
+                # draft or the operations response. Rebase before using them.
+                pending = ClaimRepair.from_draft(
+                    contract.merge(json.loads(generation.raw_text)),
+                    contract.repair.source_call_id,
+                    validation.issues,
+                    full_contract,
+                )
+            else:
                 pending = ClaimRepair.from_failure(
                     generation.raw_text, call_id, validation.issues, full_contract,
                 )
-                if pending is not None:
-                    wire.feedback = None
-            if pending is None or call_id != pending.source_call_id:
+            if pending is None:
+                # Issues outside the repairable claim shape, or too many
+                # targets, require a fresh full draft rather than stale edits.
                 wire.repair(validation.issues)
+            else:
+                wire.feedback = None
             time.sleep(retry.delay_seconds)
             continue
 
         generation = StructuredGeneration(
-            value=with_headlines(input_snapshot, generation.value),
+            value=with_headlines(input_snapshot, reduced if reduced is not None else generation.value),
             raw_text=generation.raw_text,
             receipt=generation.receipt,
         )

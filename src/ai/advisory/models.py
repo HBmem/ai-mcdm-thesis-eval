@@ -90,6 +90,29 @@ class PolicyDecisionAdvisoryResponse(Record):
     conditional_alternatives: tuple[ConditionalAlternative, ...]
 
 
+class PolicyImprovement(LabeledClaim):
+    category: Literal["policy_action", "project_alternative", "candidate_criterion"]
+    proposal: str = Field(min_length=1)
+    decision_relevance: str = Field(min_length=1)
+    evidence: tuple[EvidenceReference, ...] = Field(min_length=1)
+    tradeoff_or_prerequisite: str = Field(min_length=1)
+    evaluation_needed: str = Field(min_length=1)
+
+
+class PolicyDecisionAdvisoryResponseV2(Record):
+    schema_version: Literal["policy-decision-advisory-response-v2"] = "policy-decision-advisory-response-v2"
+    policy_improvements: tuple[PolicyImprovement, ...]
+    policy_options_gap: str | None
+    evaluation_improvements: tuple[ImprovementProposal, ...]
+    technical_appendix: tuple[EvaluatedConfiguration, ...] = Field(max_length=3)
+
+
+AdvisoryResponse = Annotated[
+    PolicyDecisionAdvisoryResponse | PolicyDecisionAdvisoryResponseV2,
+    Field(discriminator="schema_version"),
+]
+
+
 class PolicyDecisionAdvisoryInput(Record):
     schema_version: Literal["policy-decision-advisory-input-v1"] = ("policy-decision-advisory-input-v1")
     source_report_artifact_id: str = Field(min_length=1)

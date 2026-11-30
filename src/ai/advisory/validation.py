@@ -1,11 +1,14 @@
 from src.ai.advisory.models import (
     PolicyDecisionAdvisoryInput,
-    PolicyDecisionAdvisoryResponse,
+    AdvisoryResponse,
+    PolicyDecisionAdvisoryResponseV2,
 )
+import re
 from src.ai.comprehension.context import EvidenceResolutionError
 from src.ai.comprehension.models import ValidationIssue
 from src.ai.reporting.context import resolve_reporting_evidence
-from src.ai.advisory.cases import CRITERION_REMOVAL_METHOD, evaluated_case_catalog, evidence_matches_case
+from src.ai.advisory.cases import CRITERION_REMOVAL_METHOD, evaluated_case_catalog, evidence_matches_case, stakeholder_case_catalog
+from src.ai.stakeholder_language import display_names, prose_problem
 
 
 ADVISORY_IMPROVEMENT_KINDS = ("fact", "inference", "evidence_gap")
@@ -15,7 +18,7 @@ ADVISORY_CONFIGURATION_KINDS = {"evaluated": ("fact",), "proposed": ("hypothesis
 def validate_policy_decision_advisory_response(
     *,
     advisory_input: PolicyDecisionAdvisoryInput,
-    response: PolicyDecisionAdvisoryResponse,
+    response: AdvisoryResponse,
     require_claim_labels: bool = True,
     require_verified_cases: bool = False,
 ) -> tuple[ValidationIssue, ...]:
@@ -23,11 +26,19 @@ def validate_policy_decision_advisory_response(
     offered = {ref.identity() for ref in snapshot.available_evidence}
     diagnostics = {item.diagnostic_id: item for item in snapshot.diagnostics}
     diagnostic_entities = {key: diagnostic.entity_ids for key, diagnostic in diagnostics.items()}
+    stakeholder = isinstance(response, PolicyDecisionAdvisoryResponseV2)
+    case_catalog = stakeholder_case_catalog if stakeholder else evaluated_case_catalog
     catalog = (
-        {case.identity: case for case in evaluated_case_catalog(advisory_input).values()}
-        if require_verified_cases else {}
+        {case.identity: case for case in case_catalog(advisory_input).values()}
+        if require_verified_cases or stakeholder else {}
     )
     issues: list[ValidationIssue] = []
+
+    def check_prose(fields: tuple[str, ...], path: tuple[str | int, ...]) -> None:
+        problem = prose_problem(snapshot, fields)
+        if problem:
+            code, message = problem
+            issues.append(ValidationIssue(code=code, message=message, response_path=path))
 
     def check_citations(evidence, path: tuple[str | int, ...]) -> None:
         seen = set()
@@ -58,8 +69,47 @@ def validate_policy_decision_advisory_response(
                     response_path=ref_path,
                 ))
 
-    for index, improvement in enumerate(response.improvements):
-        path = ("improvements", index)
+    if stakeholder:
+        proposals = set()
+        action_count = 0
+        for index, item in enumerate(response.policy_improvements):
+            path = ("policy_improvements", index)
+            fields = (item.proposal, item.decision_relevance, item.tradeoff_or_prerequisite, item.evaluation_needed)
+            proposal = " ".join(re.findall(r"\w+", item.proposal.casefold()))
+            label_error = item.label_error(("hypothesis",), required=True)
+            if label_error or not proposal or not all(field.strip() for field in fields) or proposal in proposals:
+                issues.append(ValidationIssue(
+                    code="invalid_policy_improvement",
+                    message=label_error or "Supply a distinct concrete policy proposal, relevance, prerequisite, and evaluation.",
+                    response_path=path,
+                ))
+            if proposal not in proposals and item.category != "candidate_criterion":
+                action_count += 1
+            proposals.add(proposal)
+            if item.category != "candidate_criterion" and re.match(
+                r"\s*(?:rerun|recalculate|run (?:a |the )?(?:sensitivity|experiment)|reweight|perturb|change (?:the )?weights)\b",
+                item.proposal, re.IGNORECASE,
+            ):
+                issues.append(ValidationIssue(
+                    code="experiment_in_policy_section",
+                    message="Use this section for interventions or project alternatives. Put model experiments in evaluation improvements.",
+                    response_path=path,
+                ))
+            check_prose(fields, path)
+            check_citations(item.evidence, (*path, "evidence"))
+        gap = response.policy_options_gap
+        if (action_count < 2 and not (gap or "").strip()) or (action_count >= 2 and gap is not None):
+            issues.append(ValidationIssue(
+                code="invalid_policy_options_gap",
+                message="Explain why fewer than two distinct actions or alternatives are supported, or return null when there are two.",
+                response_path=("policy_options_gap",),
+            ))
+        if gap is not None:
+            check_prose((gap,), ("policy_options_gap",))
+
+    improvements = response.evaluation_improvements if stakeholder else response.improvements
+    for index, improvement in enumerate(improvements):
+        path = ("evaluation_improvements" if stakeholder else "improvements", index)
         label_error = improvement.label_error(
             ADVISORY_IMPROVEMENT_KINDS, required=require_claim_labels,
         )
@@ -70,9 +120,16 @@ def validate_policy_decision_advisory_response(
                 response_path=path,
             ))
         check_citations(improvement.evidence, (*path, "evidence"))
+        if stakeholder:
+            check_prose((
+                improvement.issue, improvement.proposed_modification, improvement.expected_analytical_benefit,
+                *improvement.tradeoffs_or_limitations, *improvement.further_evidence_needed, *improvement.approvals_needed,
+            ), path)
 
-    for index, alternative in enumerate(response.conditional_alternatives):
-        base_path = ("conditional_alternatives", index)
+    alternatives = response.technical_appendix if stakeholder else response.conditional_alternatives
+    seen_cases = set()
+    for index, alternative in enumerate(alternatives):
+        base_path = ("technical_appendix" if stakeholder else "conditional_alternatives", index)
         diagnostic_path = (*base_path, "diagnostic_id")
         check_citations(alternative.evidence, (*base_path, "evidence"))
         label_error = alternative.label_error(
@@ -97,8 +154,13 @@ def validate_policy_decision_advisory_response(
                 ))
             continue
 
-        if require_verified_cases:
+        if require_verified_cases or stakeholder:
             key = (alternative.diagnostic_id, alternative.entity_id, alternative.removed_criterion_id)
+            if stakeholder and key in seen_cases:
+                issues.append(ValidationIssue(
+                    code="duplicate_advisory_case", message="Select each appendix case at most once.", response_path=base_path,
+                ))
+            seen_cases.add(key)
             case = catalog.get(key)
             if case is None:
                 issues.append(ValidationIssue(
@@ -108,7 +170,8 @@ def validate_policy_decision_advisory_response(
                 ))
                 continue
             supplementary = alternative.evidence[1:]
-            if alternative != case.materialize(supplementary):
+            names = display_names(snapshot) if stakeholder else None
+            if alternative != case.materialize(supplementary, names=names):
                 issues.append(ValidationIssue(
                     code="advisory_case_binding_mismatch",
                     message="Evaluated fields and the primary citation must match the recorded case.",

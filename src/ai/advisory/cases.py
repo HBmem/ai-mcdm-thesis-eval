@@ -18,18 +18,28 @@ class EvaluatedCase:
     removed_criterion_id: str
     winner_ids: tuple[str, ...]
     limitations: tuple[str, ...]
+    winner_changed: bool = False
 
     @property
     def identity(self) -> tuple[str, str, str]:
         return (self.reference.object_id, self.entity_id, self.removed_criterion_id)
 
-    def materialize(self, supplementary: tuple[EvidenceReference, ...] = ()) -> EvaluatedConfiguration:
+    def materialize(
+        self, supplementary: tuple[EvidenceReference, ...] = (), *,
+        names: dict[str, str] | None = None,
+    ) -> EvaluatedConfiguration:
         winners = ", ".join(self.winner_ids)
         label = "Recorded winner IDs (tied)" if len(self.winner_ids) > 1 else "Recorded winner ID"
+        configuration = f"Remove criterion {self.removed_criterion_id} from the ranking for {self.entity_id}."
+        consequence = f"{label} for this completed criterion-removal case: {winners}."
+        if names is not None:
+            winners = ", ".join(names[key] for key in self.winner_ids)
+            configuration = f"Omit {names[self.removed_criterion_id]} from the ranking for {names[self.entity_id]}."
+            consequence = f"The recalculated leaders tied: {winners}." if len(self.winner_ids) > 1 else f"{winners} ranked first in this recalculation."
         return EvaluatedConfiguration(
             status="evaluated", claim_kind="fact", confidence="high",
-            configuration=f"Remove criterion {self.removed_criterion_id} from the ranking for {self.entity_id}.",
-            observed_consequence=f"{label} for this completed criterion-removal case: {winners}.",
+            configuration=configuration,
+            observed_consequence=consequence,
             diagnostic_id=self.reference.object_id,
             entity_id=self.entity_id,
             removed_criterion_id=self.removed_criterion_id,
@@ -87,13 +97,24 @@ def evaluated_case_catalog(advisory_input: PolicyDecisionAdvisoryInput) -> dict[
                 or len(winners) != len(set(winners))
             ):
                 continue
+            baseline = result.get("baseline_winner_ids")
+            changed = (
+                isinstance(baseline, list) and bool(baseline)
+                and all(isinstance(key, str) and key in alternatives for key in baseline)
+                and set(winners) != set(baseline)
+            )
             catalog.append(EvaluatedCase(
-                reference, entity_id, criterion, tuple(winners), diagnostic.limitations,
+                reference, entity_id, criterion, tuple(winners), diagnostic.limitations, changed,
             ))
     return {
         f"CASE{index}": case
         for index, case in enumerate(sorted(catalog, key=lambda item: item.identity), 1)
     }
+
+
+def stakeholder_case_catalog(advisory_input: PolicyDecisionAdvisoryInput) -> dict[str, EvaluatedCase]:
+    changed = [(key, case) for key, case in evaluated_case_catalog(advisory_input).items() if case.winner_changed]
+    return dict(changed[:3])
 
 
 def evidence_matches_case(

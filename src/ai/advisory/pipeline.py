@@ -6,7 +6,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from src.ai.advisory.models import (
     PolicyDecisionAdvisoryInput,
-    PolicyDecisionAdvisoryResponse,
+    PolicyDecisionAdvisoryResponseV2,
 )
 from src.ai.advisory.progress import (
     AdvisoryCallProgress,
@@ -144,11 +144,11 @@ def run_policy_decision_advisory(
     wire = AdvisoryWire(
         snapshot=input_snapshot, references=input_snapshot.evidence_snapshot.available_evidence,
         build_messages=lambda payload, short: build_policy_decision_advisory_messages(input_snapshot, payload, short),
-        model=PolicyDecisionAdvisoryResponse,
+        model=PolicyDecisionAdvisoryResponseV2,
         claim_rules={
+            "PolicyImprovement": {"proposal": ("hypothesis",)},
             "ImprovementProposal": {"improvement": ADVISORY_IMPROVEMENT_KINDS},
             "EvaluatedConfiguration": {"evaluated": ADVISORY_CONFIGURATION_KINDS["evaluated"]},
-            "ProposedConfiguration": {"proposed": ADVISORY_CONFIGURATION_KINDS["proposed"]},
         },
     )
 
@@ -180,7 +180,7 @@ def run_policy_decision_advisory(
         try:
             generation = backend.generate_structured(
                 messages=tuple(message.model_dump() for message in messages),
-                response_model=PolicyDecisionAdvisoryResponse,
+                response_model=PolicyDecisionAdvisoryResponseV2,
                 contract=contract,
             )
         except BackendCallError as error:

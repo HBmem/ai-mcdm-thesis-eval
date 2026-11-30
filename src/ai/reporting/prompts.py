@@ -4,20 +4,29 @@ from src.ai.comprehension.models import (
 from src.ai.reporting.models import (
     DataExplanationReportingInput,
 )
-from src.ai.reporting.headlines import headline_claims
+from src.ai.reporting.headlines import application_claims
 from src.ai.reporting.validation import eligible_diagnostic_reference_ids
+from src.ai.stakeholder_language import display_names
 from src.ai.wire import EvidenceCatalog, ProjectionTier, compact_json
 
-DATA_EXPLANATION_REPORTING_PROMPT_VERSION = "data-explanation-reporting-v5"
+DATA_EXPLANATION_REPORTING_PROMPT_VERSION = "data-explanation-reporting-v6"
 REPORTING_LABEL_PROMPT_VERSIONS = {
     DATA_EXPLANATION_REPORTING_PROMPT_VERSION,
+    "data-explanation-reporting-v5",
     "data-explanation-reporting-v3",
     "data-explanation-reporting-v4",
 }
-REPORTING_VERIFIED_PROMPT_VERSIONS = {"data-explanation-reporting-v5"}
+REPORTING_VERIFIED_PROMPT_VERSIONS = {"data-explanation-reporting-v5", DATA_EXPLANATION_REPORTING_PROMPT_VERSION}
 
 
 DATA_EXPLANATION_REPORTING_SYSTEM_PROMPT = """
+Use display names for projects, criteria, and groups throughout stakeholder prose.
+Keep IDs in evidence fields. The application supplies each group's leading
+criterion and project. Explain the implications without stating group leaders
+again. Modeled rankings do not establish stakeholder endorsement or a support
+share. A baseline score gap does not establish sensitivity.
+Use the supplied constraint summary. Treat soft preferences as trade-offs.
+Leave feasibility unresolved when a hard requirement is unevaluated.
 You are the Data Explanation and Reporting layer for a
 MCDM system.
 
@@ -185,7 +194,10 @@ def reporting_provider_payload(
 ):
     payload, offered = catalog.project(snapshot, tier)
     payload["eligible_diagnostic_evidence"] = eligible_diagnostic_reference_ids(snapshot, offered)
-    payload["application_headlines"] = [claim.statement for claim in headline_claims(snapshot)]
+    payload["display_names"] = display_names(snapshot)
+    payload["application_headlines"] = [
+        claim.statement for claims in application_claims(snapshot).values() for claim in claims
+    ]
     return payload, offered
 
 

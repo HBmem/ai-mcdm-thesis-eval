@@ -1,19 +1,21 @@
 from src.ai.advisory.models import PolicyDecisionAdvisoryInput
 from src.ai.comprehension.models import PromptMessage
 from src.ai.wire import EvidenceCatalog, compact_json
-from src.ai.advisory.wire import case_payload, project_cases
+from src.ai.advisory.wire import advisory_context, case_payload, project_cases
 
-POLICY_DECISION_ADVISORY_PROMPT_VERSION = "policy-decision-advisory-v5"
+POLICY_DECISION_ADVISORY_PROMPT_VERSION = "policy-decision-advisory-v6"
 ADVISORY_LABEL_PROMPT_VERSIONS = {
-    POLICY_DECISION_ADVISORY_PROMPT_VERSION, "policy-decision-advisory-v3", "policy-decision-advisory-v4",
+    POLICY_DECISION_ADVISORY_PROMPT_VERSION, "policy-decision-advisory-v3", "policy-decision-advisory-v4", "policy-decision-advisory-v5",
 }
-ADVISORY_CASE_PROMPT_VERSIONS = {"policy-decision-advisory-v5"}
+ADVISORY_CASE_PROMPT_VERSIONS = {"policy-decision-advisory-v5", POLICY_DECISION_ADVISORY_PROMPT_VERSION}
 
 
 ADVISORY_SYSTEM_PROMPT = """
-You are the Policy Decision Advisory layer of a multi-criteria
-decision-making system. Identify evidence-backed improvements to the
-decision model and configurations worth evaluating.
+You advise stakeholders who must decide what policy options to evaluate.
+Propose concrete actions, project alternatives, and candidate decision criteria.
+Use display names in all stakeholder prose. Reserve IDs for structured fields and
+evidence arrays. Treat soft preferences as trade-offs and carry unresolved hard
+requirements into evaluation prerequisites. A ranking does not verify feasibility.
 
 Use the explanatory report and DCL findings as leads. Independently inspect
 the underlying source evidence for material issues they may have overlooked,
@@ -36,39 +38,23 @@ Return only the requested structured response.
 
 
 ADVISORY_TASK = """
-Return improvements and conditional_alternatives. Either collection
-may be empty when there are no suitable items.
+Return schema_version policy-decision-advisory-response-v2 with these sections:
 
-When supported, surface at least one material finding that goes beyond
-repeating ranks, weights, or diagnostic outcomes. Focus on findings that
-justify a concrete investigation or model change.
-
-Supply claim_kind and confidence for every item. For an improvement, label
-its issue fact if explicitly recorded, inference if derived, or evidence_gap
-if it concerns missing information. Describe expected benefits as prospective.
-Label a proposed configuration hypothesis. The application labels evaluated cases.
-Use high confidence for unambiguous evidence or direct deductions, medium
-when materially qualified, and low when support is weak. Hypotheses use
-medium or low confidence. Confidence concerns the supplied evidence.
-
-For each improvement, describe the issue, cite the evidence, and
-propose a modification. State the expected analytical benefit and
-distinguish it from any observed change in rank or score. State the
-trade-offs or limitations. List any further evidence or approvals
-needed before changing the baseline. Use empty lists for those
-requirements when none are identified.
-
-For each conditional alternative, use one of these statuses:
-
-- evaluated: Select a case_id from evaluated_cases. The application writes the
-  configuration, outcome, winners, limitations, and primary result citation.
-  Return only status, case_id, and an evidence array of optional supplementary
-  citations. Use only citations for the case's entity or shared scenario context.
-  The evaluated branch is unavailable when evaluated_cases is empty.
-- proposed: Describe the configuration, state the question to evaluate
-  and the evaluation needed, and include supporting evidence and
-  limitations. Leave the outcome open. Do not predict ranks, scores,
-  or winners.
+- policy_improvements: Propose at least two distinct policy actions or project
+  alternatives when supported. You may also propose candidate criteria that
+  measure an objective the current model misses. State the concrete proposal,
+  why it matters for the decision, a trade-off or prerequisite, and the evaluation
+  needed. Cite the motivating objective or finding through its underlying evidence.
+  Use hypothesis with medium or low confidence and leave adoption, feasibility,
+  costs, and rankings open. If fewer than two actions or alternatives are
+  supported, explain why in policy_options_gap. Otherwise return null for the gap.
+- evaluation_improvements: Describe data collection, model changes, or analyses
+  to run. Label each issue fact, inference, or evidence_gap and distinguish
+  prospective benefits from observed results. Identify evidence needs and approvals.
+- technical_appendix: Select distinct case IDs from evaluated_cases, at most
+  three. Each entry has status evaluated, case_id, and optional supplementary
+  evidence from the same entity or shared context. The application writes the
+  outcome. Leave this section empty when no case is offered.
 """.strip()
 
 
@@ -82,6 +68,7 @@ def build_policy_decision_advisory_messages(
         projected, offered = catalog.project(snapshot, "short" if short else "compact")
         cases, primary = project_cases(snapshot, offered)
         projected["evaluated_cases"] = {key: case_payload(case, primary[key]) for key, case in cases.items()}
+        projected.update(advisory_context(snapshot))
         payload = compact_json(projected)
     return (
         PromptMessage(role="system", content=ADVISORY_SYSTEM_PROMPT),
@@ -92,9 +79,4 @@ def build_policy_decision_advisory_messages(
     )
 
 
-ADVISORY_SHORT_TASK = (
-    "Return the most material grounded improvements and conditional alternatives. "
-    "For evaluated alternatives select an offered case_id and use only same-entity or shared "
-    "supplementary citations. For proposed alternatives give a testable question and an "
-    "evaluation step. Leave a collection empty when no item is supported."
-)
+ADVISORY_SHORT_TASK = ADVISORY_TASK

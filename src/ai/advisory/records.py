@@ -2,8 +2,8 @@ from typing import Literal, Self
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from src.ai.advisory.models import PolicyDecisionAdvisoryInput, PolicyDecisionAdvisoryResponse
-from src.ai.advisory.prompts import ADVISORY_CASE_PROMPT_VERSIONS, ADVISORY_LABEL_PROMPT_VERSIONS
+from src.ai.advisory.models import AdvisoryResponse, PolicyDecisionAdvisoryInput, PolicyDecisionAdvisoryResponseV2
+from src.ai.advisory.prompts import ADVISORY_CASE_PROMPT_VERSIONS, ADVISORY_LABEL_PROMPT_VERSIONS, POLICY_DECISION_ADVISORY_PROMPT_VERSION
 from src.ai.advisory.serialization import hash_advisory_input
 from src.ai.advisory.validation import validate_policy_decision_advisory_response
 from src.ai.backend import BackendReceipt, ProviderErrorDetails
@@ -84,7 +84,7 @@ class AdvisoryCallRecord(Record):
 
     receipt: BackendReceipt | None = None
     raw_response: str | None = None
-    parsed_response: PolicyDecisionAdvisoryResponse | None = None
+    parsed_response: AdvisoryResponse | None = None
     error: AdvisoryCallError | None = None
     retry: RetryDecision | None = None
     redacted: bool = False
@@ -149,6 +149,8 @@ class AdvisoryCallRecord(Record):
         if self.retry is not None:
             raise ValueError("A completed advisory call cannot schedule a retry.")
 
+        if (self.request.prompt_version == POLICY_DECISION_ADVISORY_PROMPT_VERSION) != isinstance(self.parsed_response, PolicyDecisionAdvisoryResponseV2):
+            raise ValueError("Advisory response version must match its prompt contract.")
         issues = validate_policy_decision_advisory_response(
             advisory_input=self.input_snapshot,
             response=self.parsed_response,
@@ -172,7 +174,7 @@ class PolicyDecisionAdvisoryArtifact(Record):
     source_call_id: str = Field(min_length=1)
     request: AdvisoryRequestMetadata
     input_snapshot: PolicyDecisionAdvisoryInput
-    response: PolicyDecisionAdvisoryResponse
+    response: AdvisoryResponse
     receipt: BackendReceipt
     content_review: ContentReview = Field(default_factory=ContentReview)
 
@@ -183,6 +185,8 @@ class PolicyDecisionAdvisoryArtifact(Record):
             self.input_snapshot,
         )
 
+        if (self.request.prompt_version == POLICY_DECISION_ADVISORY_PROMPT_VERSION) != isinstance(self.response, PolicyDecisionAdvisoryResponseV2):
+            raise ValueError("Advisory response version must match its prompt contract.")
         issues = validate_policy_decision_advisory_response(
             advisory_input=self.input_snapshot,
             response=self.response,

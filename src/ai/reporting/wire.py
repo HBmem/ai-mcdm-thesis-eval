@@ -11,7 +11,8 @@ from pydantic_core import to_jsonable_python
 from src.ai.backend import WireValidationError
 from src.ai.comprehension.models import PromptMessage
 from src.ai.reporting.context import resolve_reporting_evidence
-from src.ai.reporting.headlines import headline_claims
+from src.ai.reporting.headlines import application_claims
+from src.ai.stakeholder_language import display_names, normalize_display_aliases, prose_problem
 from src.ai.reporting.models import DataExplanationReportingInput
 from src.ai.reporting.prompts import reporting_provider_payload
 from src.ai.models.analysis import ValidationIssue
@@ -58,9 +59,77 @@ def _diagnostic_claim_name(section: str) -> str:
 @dataclass(frozen=True)
 class ReportingContract(EvidenceResponseContract):
     eligible: dict[str, tuple[str, ...]]
+    snapshot: DataExplanationReportingInput | None = None
+
+    def _normalize_prose(self, draft: dict) -> list[ValidationIssue]:
+        if self.snapshot is None:
+            return []
+        snapshot = self.snapshot
+        names = display_names(snapshot)
+        ambiguous = {
+            entity.id
+            for collection in (snapshot.scenario.objectives, snapshot.scenario.assumptions, snapshot.scenario.constraints)
+            for entity in collection or ()
+        }
+        ambiguous.update(ref.object_id for ref in snapshot.available_evidence if ref.object_type in {"scenario", "diagnostic"})
+        unambiguous = frozenset(names.keys() - ambiguous)
+        known_findings = {finding.finding_id for finding in snapshot.comprehension_findings}
+        issues = []
+
+        def normalize(container: dict | list, key: str | int, path: tuple[str | int, ...]) -> str:
+            text = container[key]
+            rendered = normalize_display_aliases(text, names, unambiguous)
+            if rendered != text:
+                container[key] = rendered
+                self.normalizations.append(_issue(
+                    "stakeholder_alias_normalized", "Rendered a model identifier as its display name.", path,
+                ))
+            return rendered
+
+        for section, content in draft.items():
+            if section not in self.schema["properties"] or not isinstance(content, dict):
+                continue
+            if isinstance(content.get("heading"), str):
+                path = (section, "heading")
+                if problem := prose_problem(snapshot, (normalize(content, "heading", path),)):
+                    issues.append(_issue(*problem, path))
+            if not isinstance(content.get("claims"), list):
+                continue
+            for index, claim in enumerate(content["claims"]):
+                if not isinstance(claim, dict):
+                    continue
+                path = (section, "claims", index)
+                lineage = claim.get("source_finding_ids")
+                if isinstance(lineage, list) and all(isinstance(key, str) for key in lineage):
+                    retained = list(dict.fromkeys(key for key in lineage if key in known_findings))
+                    if retained != lineage:
+                        claim["source_finding_ids"] = retained
+                        self.normalizations.append(_issue(
+                            "unrecognized_lineage_removed",
+                            "Removed unknown or repeated optional finding links. Evidence citations are unchanged.",
+                            (*path, "source_finding_ids"),
+                        ))
+                fields = [
+                    normalize(claim, field, (*path, field))
+                    for field in ("statement", "verification_needed") if isinstance(claim.get(field), str)
+                ]
+                for field in ("assumptions", "caveats", "uncertainties"):
+                    items = claim.get(field)
+                    if not isinstance(items, list):
+                        continue
+                    for offset, item in enumerate(items):
+                        field_path = (*path, field, offset)
+                        if field == "uncertainties" and isinstance(item, dict) and isinstance(item.get("detail"), str):
+                            fields.append(normalize(item, "detail", (*field_path, "detail")))
+                        elif field != "uncertainties" and isinstance(item, str):
+                            fields.append(normalize(items, offset, field_path))
+                if problem := prose_problem(snapshot, fields, report=True):
+                    issues.append(_issue(*problem, path))
+        return issues
 
     def decode(self, payload: object) -> object:
         normalized = deepcopy(payload)
+        prose_issues = self._normalize_prose(normalized) if isinstance(normalized, dict) else []
         issues = []
         if isinstance(normalized, dict):
             for section in self.schema["properties"]:
@@ -90,9 +159,9 @@ class ReportingContract(EvidenceResponseContract):
         try:
             decoded = super().decode(normalized)
         except WireValidationError as error:
-            raise WireValidationError(tuple((*issues, *error.issues)[:30])) from None
+            raise WireValidationError(tuple((*issues, *error.issues, *prose_issues)[:30])) from None
         if issues:
-            raise WireValidationError(tuple(issues[:30]))
+            raise WireValidationError(tuple((*issues, *prose_issues)[:30]))
         for section in self.eligible:
             content = decoded[section]
             if content is not None:
@@ -124,7 +193,7 @@ class ReportingWire(StageWire):
         messages = self.build_messages(compact_json(payload), self.tier == "short")
         if self.feedback is not None:
             messages = (*messages, self.feedback)
-        return messages, ReportingContract(schema, offered, eligible)
+        return messages, ReportingContract(schema, offered, eligible, self.snapshot)
 
 
 def _target(path: tuple) -> str:
@@ -155,6 +224,15 @@ class ClaimRepair:
         try:
             draft = json.loads(raw)
         except (ValueError, RecursionError):
+            return None
+        return cls.from_draft(draft, source_call_id, issues, contract)
+
+    @classmethod
+    def from_draft(
+        cls, draft: object, source_call_id: str, issues: tuple[ValidationIssue, ...],
+        contract: ReportingContract,
+    ) -> ClaimRepair | None:
+        if not issues:
             return None
         expected = contract.schema["properties"]
         if (
@@ -226,7 +304,8 @@ class ClaimRepair:
                 )}
 
         selected = dict.fromkeys(key for ids in eligible.values() for key in ids)
-        headline_sources = {ref.identity() for claim in headline_claims(snapshot) for ref in claim.evidence}
+        headlines = tuple(claim for claims in application_claims(snapshot).values() for claim in claims)
+        headline_sources = {ref.identity() for claim in headlines for ref in claim.evidence}
         selected.update(dict.fromkeys(key for key, ref in full.offered.items() if ref.identity() in headline_sources))
         targets = []
         variants = []
@@ -300,7 +379,8 @@ class ClaimRepair:
                     "Do not empty a required section. Use only catalog IDs, with an eligible primary result in "
                     "analytical sections. Agreement is not consensus, and a baseline score gap is not robustness. "
                     "Keep the established claim labels and verification requirements in the schema. "
-                    "Interpret application headline facts without restating them."
+                    "Interpret application facts without restating group leaders. Use display names in prose. "
+                    "Keep soft preferences distinct from hard feasibility requirements."
                 ),
             ),
             PromptMessage(role="user", content="REPORT_REPAIR:\n" + compact_json({
@@ -308,7 +388,8 @@ class ClaimRepair:
                 "section_claim_counts": {
                     name: len(section["claims"]) for name, section in self.draft.items() if isinstance(section, dict)
                 },
-                "application_headlines": [claim.statement for claim in headline_claims(snapshot)],
+                "application_headlines": [claim.statement for claim in headlines],
+                "display_names": display_names(snapshot),
             })),
         )
         return messages, RepairContract(schema, full, self)
@@ -329,6 +410,10 @@ class RepairContract:
         return self.full.normalizations
 
     def decode(self, payload: object) -> object:
+        return self.full.decode(self.merge(payload))
+
+    def merge(self, payload: object) -> dict:
+        """Apply operations while retaining the provider's citation IDs and selectors."""
         operations = checked_operations(self.schema, payload, self.repair.targets)
 
         merged = deepcopy(self.repair.draft)
@@ -349,4 +434,4 @@ class RepairContract:
             ]
         for section, claim in moved:
             merged[section]["claims"].append(claim)
-        return self.full.decode(merged)
+        return merged

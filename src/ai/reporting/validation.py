@@ -19,7 +19,8 @@ from src.ai.reporting.models import (
     ReportSection,
 )
 from src.ai.models.analysis import ClaimKind
-from src.ai.reporting.headlines import headline_claims
+from src.ai.reporting.headlines import application_claims, headline_claims
+from src.ai.stakeholder_language import prose_problem
 
 
 REPORT_CLAIM_KINDS: dict[str, tuple[ClaimKind, ...]] = {
@@ -174,17 +175,29 @@ def validate_report_response(
     require_claim_labels: bool = True,
     require_primary_diagnostic: bool = False,
     require_headlines: bool = False,
+    stakeholder_prose: bool = False,
 ) -> ReportValidationResult:
     claims = extract_report_claims(report)
     issues: list[ValidationIssue] = []
-    if require_headlines:
-        expected = headline_claims(reporting_input)
-        if report.aggregate_results.claims[:len(expected)] != expected:
+    owned = (
+        application_claims(reporting_input) if stakeholder_prose and require_headlines
+        else {"aggregate_results": headline_claims(reporting_input, stakeholder_names=False)}
+        if require_headlines else {}
+    )
+    for section, expected in owned.items():
+        if getattr(report, section).claims[:len(expected)] != expected:
             issues.append(ValidationIssue(
                 code="headline_facts_mismatch",
                 message="Application-owned headline claims must exactly match the saved calculation.",
-                response_path=("aggregate_results", "claims"),
+                response_path=(section, "claims"),
             ))
+    if stakeholder_prose:
+        for section in dict.fromkeys(candidate.section for candidate in claims):
+            content = getattr(report, section)
+            problem = prose_problem(reporting_input, (content.heading,)) if content is not None else None
+            if problem:
+                code, message = problem
+                issues.append(ValidationIssue(code=code, message=message, response_path=(section, "heading")))
 
     available_evidence = {
         reference.identity()
@@ -200,6 +213,14 @@ def validate_report_response(
 
     for candidate in claims:
         claim = candidate.claim
+        if stakeholder_prose and candidate.claim_index >= len(owned.get(candidate.section, ())):
+            problem = prose_problem(reporting_input, (
+                claim.statement, claim.verification_needed or "", *claim.assumptions, *claim.caveats,
+                *(item.detail for item in claim.uncertainties),
+            ), report=True)
+            if problem:
+                code, message = problem
+                issues.append(ValidationIssue(code=code, message=message, response_path=candidate.response_path))
         label_error = claim.label_error(
             REPORT_CLAIM_KINDS[claim.claim_type], required=require_claim_labels,
         )
@@ -389,3 +410,63 @@ def validate_report_response(
         claims=claims,
         issues=tuple(issues),
     )
+
+
+def reduce_invalid_report(
+    snapshot: DataExplanationReportingInput,
+    report: DataExplanationReport,
+    issues: tuple[ValidationIssue, ...],
+) -> DataExplanationReport | None:
+    """On the last attempt, omit rejected prose without relaxing evidence checks."""
+    rejected = {}
+    headings = set()
+    sections = {candidate.section for candidate in extract_report_claims(report)}
+    for issue in issues:
+        path = issue.response_path
+        if len(path) < 2 or path[0] not in sections:
+            return None
+        section = path[0]
+        if path[1:] == ("heading",):
+            headings.add(section)
+        elif len(path) >= 3 and path[1] == "claims" and isinstance(path[2], int):
+            rejected.setdefault(section, set()).add(path[2])
+        else:
+            return None
+
+    updates = {}
+    for name in rejected.keys() | headings | {"limitations"}:
+        section = getattr(report, name)
+        kept = tuple(claim for index, claim in enumerate(section.claims) if index not in rejected.get(name, ()))
+        if not kept and name in _OPTIONAL_SECTION_KINDS:
+            diagnostic_ids = _completed_diagnostic_ids(snapshot, name)
+            reference = next((
+                ref for ref in snapshot.available_evidence
+                if ref.object_type == "diagnostic" and ref.object_id in diagnostic_ids
+                and ref.field_path == ("result",)
+            ), None)
+            if reference is None:
+                return None
+            kept = (ReportClaim(
+                statement="A completed diagnostic is available in the evidence. Its interpretation was omitted after validation.",
+                claim_type="computed_result", claim_kind="fact", confidence="high",
+                evidence=(reference,),
+            ),)
+        if not kept or name == "limitations":
+            kept += (ReportClaim(
+                statement=(
+                    "This report is abbreviated. Some generated claims were omitted after validation."
+                    if name == "limitations" else
+                    "The generated interpretation for this section was omitted after validation."
+                ),
+                claim_type="evidence_gap", claim_kind="evidence_gap", confidence="high", evidence=(),
+            ),)
+        updates[name] = section.model_copy(update={
+            "claims": kept,
+            "heading": name.replace("_", " ").title() if name in headings else section.heading,
+        })
+    candidate = report.model_copy(update=updates)
+    if validate_report_response(
+        reporting_input=snapshot, report=candidate, require_primary_diagnostic=True, stakeholder_prose=True,
+    ).valid:
+        return candidate
+    return None

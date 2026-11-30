@@ -21,7 +21,7 @@ from src.ai.reporting.models import (
     DataExplanationReport,
     DataExplanationReportingInput,
 )
-from src.ai.reporting.prompts import REPORTING_LABEL_PROMPT_VERSIONS, REPORTING_VERIFIED_PROMPT_VERSIONS
+from src.ai.reporting.prompts import DATA_EXPLANATION_REPORTING_PROMPT_VERSION, REPORTING_LABEL_PROMPT_VERSIONS, REPORTING_VERIFIED_PROMPT_VERSIONS
 from src.ai.reporting.serialization import (
     hash_reporting_input,
 )
@@ -211,6 +211,7 @@ class ReportingCallRecord(Record):
             require_claim_labels=self.request.prompt_version in REPORTING_LABEL_PROMPT_VERSIONS,
             require_primary_diagnostic=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
             require_headlines=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
+            stakeholder_prose=self.request.prompt_version == DATA_EXPLANATION_REPORTING_PROMPT_VERSION,
         )
 
         if not validation.valid:
@@ -264,6 +265,7 @@ class DataExplanationReportArtifact(Record):
             require_claim_labels=self.request.prompt_version in REPORTING_LABEL_PROMPT_VERSIONS,
             require_primary_diagnostic=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
             require_headlines=self.request.prompt_version in REPORTING_VERIFIED_PROMPT_VERSIONS,
+            stakeholder_prose=self.request.prompt_version == DATA_EXPLANATION_REPORTING_PROMPT_VERSION,
         )
 
         if not validation.valid:
