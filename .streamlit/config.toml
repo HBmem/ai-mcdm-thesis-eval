@@ -1,0 +1,34 @@
+[theme]
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "0.5rem"
+
+[theme.light]
+primaryColor = "#2157A3"
+backgroundColor = "#FAFBFD"
+secondaryBackgroundColor = "#EAF0F8"
+textColor = "#172438"
+borderColor = "#C3D1E2"
+blueColor = "#2157A3"
+violetColor = "#6944A6"
+greenColor = "#21704F"
+orangeColor = "#985307"
+yellowColor = "#985307"
+redColor = "#A73441"
+grayColor = "#53657A"
+dataframeHeaderBackgroundColor = "#EAF0F8"
+
+[theme.dark]
+primaryColor = "#8BB9FF"
+backgroundColor = "#111925"
+secondaryBackgroundColor = "#1E2A3C"
+textColor = "#EDF3FB"
+borderColor = "#40526B"
+blueColor = "#8BB9FF"
+violetColor = "#C5ADFF"
+greenColor = "#79D8AE"
+orangeColor = "#FFBF72"
+yellowColor = "#FFBF72"
+redColor = "#FFA1AC"
+grayColor = "#B0C1D6"
+dataframeHeaderBackgroundColor = "#1E2A3C"

@@ -279,22 +279,59 @@ These diagnostics are descriptive and conditional, with no high/low agreement or
 universal robustness classification. Participant influence cases are grouped without
 participant identifiers; no population representativeness or causal effect is inferred.
 
-Artifact schema `1.1` adds typed comprehension state and per-attempt call records.
-The dashboard continues to read `1.0` artifacts. Call sidecars are saved immediately,
-so they survive a later stage failure or interruption; the final run JSON embeds the
-same records. Interrupted batches may require inspecting sidecars directly because
-the run manifest is finalized separately. Historical batches remain immutable.
-Fresh runs regenerate comprehension. `context_package` requires matching run,
-source and configuration hashes before supplying a downstream task package.
+## Reviewing saved runs
 
-The main dashboard's **AI calls** view associates the selected call and attempt
-with its run, exact role-labelled messages, structured input, output schema, raw and
-parsed response, verification results, receipt, and errors. It never invokes a model.
-Prompts use aggregate allowlisted data; source metadata needing redaction is rejected
-before sending. Export/display sanitization removes known credentials, recognizable
-secret fields, bearer tokens and email addresses. Redacted records are labelled.
-Arbitrary sensitive prose cannot be identified reliably: source metadata still needs
-appropriate review. The separate `dashboard_demo` is unchanged.
+From the repository root, install the existing dependencies and open the viewer:
+
+```bash
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+streamlit run app.py -- --results results
+```
+
+The dashboard reads local files. It requires no provider credentials or experiment
+execution. Point `--results` at a directory containing batches. The catalog reads
+manifest v1.0 entries and their nested schema-v2.0 `result.json` snapshots.
+
+- **Runs** lists saved and pending runs and flags unavailable or unsupported data.
+- **MCDM results** shows session, group and participant calculations, recorded
+  inputs, diagnostics, assertions, baseline comparisons and provenance.
+- **AI interpretation** shows each repetition's comprehension stages, explanation
+  report and decision advisory. Open **Evidence** on a claim to see the exact
+  cited value, run, relative file and JSON Pointer. Where the calculated value is
+  available, the popover compares it with the model input and links to its
+  source. Reported-input interventions can produce differences.
+- **Compare runs** aligns two runs by alternative and criterion ID for numerical
+  deltas, and by stage, group and section for side-by-side AI review. Choose the
+  AI repetition independently on each side. Model filters match saved model IDs
+  across experiments, including runs with more than one model. The selected
+  stage shows its own response receipt. Requested-only models and providers
+  recovered from batch configuration are labeled. Settings such as temperature
+  appear when recorded for the run or response.
+
+Evidence tables use run-local names with IDs retained for audit. Unresolved names
+are marked in the table. The light and dark themes use blue for source links,
+violet for AI attribution, green for recorded passes or matches, amber for
+warnings, red for failures or rejection, and gray for supporting metadata.
+The comparison selectors use Streamlit Extras’ `grid` helper for aligned rows.
+`streamlit-extras==1.6.0` is installed with the requirements and pulls in Plotly.
+
+Type and confidence badges reproduce the saved AI labels. The assessment,
+reference validation, and review badges show their separately recorded statuses.
+Use the cited values to review the wording of each claim. Diagnostic values are
+read from persisted numerical snapshots in the AI artifacts. A run without
+those snapshots may have calculations but no visible diagnostics.
+
+The optional raw artifact and call/response expanders display sanitized exports.
+Interpretation artifacts require `save_ai_responses`; attempt records additionally
+depend on the run's save settings. Use **Refresh results** to rescan after a
+checkpoint. Keep the viewer local for artifacts containing sensitive source data.
+
+Run the dashboard tests with:
+
+```bash
+python -m unittest discover -s tests -p test_app.py
+```
 
 Verification uses the test-only client in `tests/dcl_fakes.py`, including a localhost
 OpenAI-compatible server for real SDK/CLI tests. These exercise transport integration

@@ -1,204 +1,270 @@
 import json
 from pathlib import Path
 import sys
-import tempfile
+from tempfile import TemporaryDirectory
 import unittest
-
-from dcl_fakes import execute_test_batch, CloudServer
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from streamlit.testing.v1 import AppTest
 
-from src.load_experiments import load_experiments
-from src.runner import ROOT, build_plan, execute_batch
+from dashboard.ai import load_ai, load_stage, sections
+from dashboard.catalog import scan
+from dashboard.evidence import pointer, resolve
+from dashboard.evidence_labels import evidence_display, name_index
+from dashboard.mcdm import comparison, load_mcdm
+from dashboard.model_metadata import UNKNOWN, metadata, run_models
 
 
-execute_batch = execute_test_batch
+APP = Path(__file__).resolve().parents[1] / "app.py"
+
 
 class DashboardTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.temporary=tempfile.TemporaryDirectory()
-        cls.path,cls.results=execute_batch(build_plan(load_experiments()),cls.temporary.name)
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.temporary.cleanup()
+    def write(self, relative, value):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return path
 
-    def app(self, root):
-        return AppTest.from_file(ROOT/'app.py',default_timeout=15)
+    def saved_run(self, batch="batch", run_id="run-1", score=0.9, case="S00"):
+        directory = f"experiments/{case}/control/r001/{run_id}"
+        self.write(f"{batch}/manifest.json", {
+            "schema_version": "1.0",
+            "created_at": "2026-11-30T00:00:00Z",
+            "runs": {f"{case}/control#r001": {
+                "case_key": f"{case}/control", "run_id": run_id, "status": "passed", "directory": directory,
+            }},
+        })
+        self.write(f"{batch}/{directory}/result.json", {
+            "schema_version": "2.0", "run_id": run_id, "case_key": f"{case}/control",
+            "name": "Transport options", "status": "passed",
+            "mcdm": {"session": {"entity_id": f"{case}/control", "scope": "session",
+                                 "weighting": {"criterion_weights": [{"criterion_id": "C1", "weight": 1.0}]},
+                                 "metadata": {"applied_criterion_weights": {"C1": 1.0}},
+                                 "ranking": {"rankings": [{"alternative_id": "A", "rank": 1,
+                                                           "alternative_name": "Bus",
+                                                           "closeness_coefficient": score}]}}},
+            "inputs": {"session": {"criteria": [{"id": "C1", "name": "Travel time", "unit": "minutes"}]}},
+            "execution": {"ai_status": "completed", "ai_repetitions": {"1": {"stages": {"session_profile": "completed"}}}},
+        })
+        return f"{batch}/{directory}"
 
-    def run_app(self, app, root):
-        # AppTest.from_file has no args parameter in the installed version.
-        with patch.object(sys,'argv',['app.py','--results',str(root)]):
+    def saved_profile(self, directory, run_id="run-1", repetition=1, score=0.8, model=None):
+        citation = {"object_type": "calculation", "object_id": "S00/control",
+                    "field_path": ["ranking", "rankings", 0, "closeness_coefficient"]}
+        claim = {"statement": "A ranks first.", "claim_kind": "fact", "confidence": "high",
+                 "assessment": "supported", "evidence": [citation]}
+        path = f"ai/repetitions/r{repetition:03d}/data_comprehension/session_profile/artifact.json"
+        self.write(f"{directory}/{path}", {
+            "schema_version": "dcl-artifact-export-v1",
+            "artifact": {
+                "request": {"run_id": run_id, "ai_repetition": repetition, "stage": "session_profile",
+                            "input_origin": "reported"},
+                "receipt": {"returned_model": model} if model else {},
+                "input_snapshot": {"criteria": [{"id": "C1", "unit": "minutes"}], "calculation": {
+                    "entity_id": "S00/control", "scope": "session",
+                    "ranking": {"rankings": [{"alternative_id": "A", "rank": 1,
+                                              "closeness_coefficient": score}]}},
+                    "diagnostics": [{"diagnostic_id": "session:margin", "kind": "score_margin",
+                                     "status": "completed", "result": {"gap": 0.2}}]},
+                "response": {"ranking": claim},
+                "findings": [{"response_path": ["ranking"], "reference_status": "validated",
+                              "content_review": {"status": "rejected"}}],
+            },
+        })
+        return citation
+
+    def run_app(self, app=None):
+        if app is None:
+            app = AppTest.from_file(str(APP), default_timeout=15)
+        with patch.object(sys, "argv", ["app.py", "--results", str(self.root)]):
             app.run()
-        self.assertFalse(app.exception, [str(x.value) for x in app.exception])
+        self.assertFalse(app.exception, [element.value for element in app.exception])
         return app
 
-    def test_empty_root(self):
-        with tempfile.TemporaryDirectory() as root:
-            app=self.run_app(self.app(root),root)
-            self.assertTrue(any('No readable result batches' in x.value for x in app.info))
+    def test_empty_results(self):
+        app = self.run_app()
+        self.assertIn("No saved experiment runs", app.info[0].value)
 
-    def test_scenario_selection_displayed_values_and_sensitivity(self):
-        root=self.temporary.name
-        before={p: p.stat().st_mtime_ns for p in Path(root).rglob('*') if p.is_file()}
-        app=self.run_app(self.app(root),root)
-        self.assertEqual(app.metric[0].value,'passed')
-        self.assertEqual(app.metric[1].value,self.results[0].topsis['rankings'][0]['alternative_id'])
-        self.assertEqual(app.metric[2].value,'0.000000')
-        # Sidebar selectors: Batch, Scenario, Variant.
-        app.sidebar.selectbox[1].select('S04')
-        self.run_app(app,root)
-        self.assertTrue(any('Target and achieved profiles' in x.value for x in app.markdown))
-        self.assertTrue(any('target' in x.value.columns for x in app.dataframe))
-        app.sidebar.selectbox[1].select('S08')
-        self.run_app(app,root)
-        self.assertTrue(any('Winner changes are bounded' in x.value for x in app.caption))
-        self.assertTrue(any(x.label=='Sensitivity criterion' for x in app.selectbox))
-        app.sidebar.selectbox[2].select_index(4)
-        self.run_app(app,root)
-        self.assertTrue(any("S08_C1_W4" in x.value for x in app.caption))
-        self.assertEqual(before,{p: p.stat().st_mtime_ns for p in Path(root).rglob('*') if p.is_file()})
+    def test_catalog_keeps_valid_and_partial_runs(self):
+        self.saved_run()
+        self.write("unsupported/manifest.json", {"schema_version": "1.0", "runs": []})
+        self.write("broken/manifest.json", {"schema_version": "unknown"})
+        self.write("partial/manifest.json", {"schema_version": "1.0", "runs": {
+            "pending": {"case_key": "pending", "status": "pending"},
+            "missing": {"case_key": "missing", "run_id": "missing", "directory": "missing"},
+            "unsafe": {"case_key": "unsafe", "run_id": "unsafe", "directory": "../batch"},
+        }})
+        catalog, warnings = scan(self.root)
+        by_case = {run.case: run for run in catalog if run.case}
+        self.assertEqual(by_case["S00/control"].availability, "Saved")
+        self.assertEqual(by_case["pending"].availability, "Pending")
+        self.assertEqual(by_case["missing"].availability, "Missing result snapshot")
+        self.assertIsNone(by_case["unsafe"].directory)
+        self.assertTrue(warnings)
 
-    def test_failed_run_messages(self):
-        with tempfile.TemporaryDirectory() as root:
-            batch=Path(root)/'batch';batch.mkdir()
-            value=self.results[0].model_dump()
-            value.update(status='failed',preferences={},topsis={},inputs={},applied_weights={})
-            value['execution']['messages']=['Injected calculation error']
-            (batch/'run.json').write_text(json.dumps(value))
-            (batch/'manifest.json').write_text(json.dumps({'schema_version':'1.0','status':'completed','runs':[{'experiment_id':'S01','case_key':'S01','file':'run.json','status':'failed'}]}))
-            app=self.run_app(self.app(root),root)
-            self.assertEqual(app.metric[0].value,'failed')
-            self.assertTrue(any('Injected calculation error' in x.value for x in app.error))
+    def test_stage_isolation_and_reported_evidence(self):
+        directory = self.saved_run()
+        citation = self.saved_profile(directory, repetition=2)
+        bad = self.write(f"{directory}/ai/repetitions/r002/data_explanation_reporting/artifact.json", {})
+        bad.write_text("{", encoding="utf-8")
+        run = scan(self.root)[0][0]
+        mcdm = load_mcdm(run)
+        pipeline = load_ai(run, mcdm.result["execution"])
+        self.assertEqual(pipeline.repetitions, (1, 2))
+        profile = load_stage(run, 2, "Session profile")[0][""]
+        self.assertTrue(load_stage(run, 2, "Explanation report")[1])
+        claim = sections(profile)["ranking"][1][0]
+        self.assertEqual(claim.review, "rejected")
+        self.assertEqual(claim.body["confidence"], "high")
+        item = resolve(profile, citation, mcdm)
+        self.assertEqual((item.value, item.numerical_value), (0.8, 0.9))
+        self.assertEqual(item.state, "Differs from saved MCDM")
+        self.assertEqual(pointer(item.numerical_path), "/mcdm/session/ranking/rankings/0/closeness_coefficient")
+        self.assertIsNone(resolve(profile, {**citation, "field_path": ["absent"]}, mcdm))
+        diagnostic = resolve(profile, {"object_type": "diagnostic", "object_id": "session:margin",
+                                       "field_path": ["result", "gap"]}, mcdm)
+        self.assertEqual((diagnostic.value, diagnostic.section), (0.2, "Diagnostics"))
+        criterion = resolve(profile, {"object_type": "criterion", "object_id": "C1",
+                                      "field_path": ["unit"]}, mcdm)
+        self.assertEqual((criterion.value, criterion.section), ("minutes", "Inputs"))
+        self.assertEqual(pointer(criterion.numerical_path), "/inputs/session/criteria/0/unit")
 
-    def test_invalid_manifest_version_and_path_escape(self):
-        for manifest in (
-            {'schema_version':'99','runs':[]},
-            {'schema_version':'1.0','status':'completed','runs':[{'experiment_id':'S01','case_key':'S01','file':'../outside.json','status':'passed'}]},
-        ):
-            with self.subTest(manifest=manifest), tempfile.TemporaryDirectory() as root:
-                batch=Path(root)/'batch';batch.mkdir()
-                (batch/'manifest.json').write_text(json.dumps(manifest))
-                app=self.run_app(self.app(root),root)
-                self.assertTrue(app.warning)
-                self.assertTrue(app.info)
+    def test_comparison_keeps_missing_values(self):
+        rows = list(comparison([{"id": "A", "rank": 1}, {"id": "B", "rank": 2}],
+                               [{"id": "A", "rank": 2}], "id", ("rank",)))
+        self.assertEqual([row["Δ rank"] for row in rows], [1, None])
 
-    def test_unsupported_artifact_and_missing_artifact(self):
-        for payload in (None,json.dumps({'schema_version':'99'})):
-            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as root:
-                batch=Path(root)/'batch';batch.mkdir()
-                (batch/'manifest.json').write_text(json.dumps({'schema_version':'1.0','status':'completed','runs':[{'experiment_id':'S01','case_key':'S01','file':'run.json','status':'passed'}]}))
-                if payload:
-                    (batch/'run.json').write_text(payload)
-                app=self.run_app(self.app(root),root)
-                self.assertTrue(app.error)
-                self.assertTrue(any('Cannot read result' in x.value for x in app.error))
+    def test_model_receipt_has_precedence_and_settings_keep_zero(self):
+        item = metadata({
+            "receipt": {"returned_model": "vendor/snapshot", "requested_model": "vendor/latest",
+                        "model_version": "1.2"},
+            "request": {"prompt_version": "prompt-v3", "parameters": {"temperature": 0}},
+        }, batch={"provider": "openrouter", "model": "vendor/latest", "max_tokens": 1})
+        self.assertEqual((item.name, item.requested), ("vendor/snapshot", "vendor/latest"))
+        self.assertEqual((item.provider, item.provider_source), ("openrouter", "Batch configuration"))
+        self.assertEqual((item.version, item.prompt_version), ("1.2", "prompt-v3"))
+        self.assertEqual(item.settings, (("temperature", 0, "Request"),))
+        self.assertEqual(metadata({}).name, UNKNOWN)
+        self.assertEqual(metadata({"receipt": {"requested_model": "vendor/model"}}).name, "vendor/model")
+        self.assertEqual(metadata({"receipt": {"returned_model": "x"}}, batch={"model": "y", "provider": "z"}).provider, "")
 
-    def test_ai_call_selection_matches_exact_messages_and_run(self):
-        root=self.temporary.name
-        app=self.run_app(self.app(root),root)
-        result=self.results[0]
-        selector=next(w for w in app.selectbox if w.label=='AI call')
-        self.assertEqual(len(selector.options),3)
-        for index in (0,1,2):
-            next(w for w in app.selectbox if w.label=='AI call').select_index(index)
-            self.run_app(app,root)
-            call=result.comprehension.calls[index]
-            displayed=[element.value for element in app.code]
-            self.assertIn(call.messages[0]['content'],displayed)
-            self.assertIn(call.messages[1]['content'],displayed)
-            self.assertIn(call.raw_output,displayed)
-            self.assertTrue(any(call.call_id in item.value and result.run_id in item.value for item in app.caption))
-            values=[json.loads(item.value) for item in app.json]
-            self.assertIn(call.input,values)
-            self.assertIn(call.parsed_output,values)
-        app.sidebar.selectbox[1].select('S04')
-        self.run_app(app,root)
-        next_result=next(r for r in self.results if r.case_key=='S04')
-        self.assertTrue(any(next_result.run_id in item.value for item in app.caption))
-        self.assertFalse(any(result.comprehension.calls[2].call_id in item.value for item in app.caption))
+    def test_nested_evidence_labels_preserve_ids_and_values(self):
+        run_dir = self.saved_run()
+        self.saved_profile(run_dir)
+        numerical = load_mcdm(scan(self.root)[0][0])
+        names = name_index(numerical)
+        original = {"cases": [{"winner_ids": ["A", "B"], "applied_weights": {"C1": 0.25},
+                               "alternative_changes": [{"alternative_id": "A", "score_delta": -0.5}]}]}
+        row = evidence_display(original, names)["cases"][0]
+        self.assertEqual(row["winner_ids"], ["Bus (A)", "B (name unavailable)"])
+        self.assertEqual(row["applied_weights"], {"Travel time (C1)": 0.25})
+        change = row["alternative_changes"][0]
+        self.assertEqual(list(change)[0], "alternative_name")
+        self.assertEqual((change["alternative_name"], change["alternative_id"], change["score_delta"]),
+                         ("Bus", "A", -0.5))
+        self.assertEqual(original["cases"][0]["winner_ids"], ["A", "B"])
+        self.assertEqual(evidence_display("C1", names, ("criteria", 0, "id")), "Travel time (C1)")
 
-    def test_failed_call_and_legacy_empty_state(self):
-        from dcl_fakes import CONFIG, FakeClient
-        from src.runner import execute_batch as real_execute_batch
-        with tempfile.TemporaryDirectory() as root:
-            _,results=real_execute_batch(build_plan(load_experiments(),'S01'),root,
-                ai_config=CONFIG,ai_client=FakeClient(lambda value:'malformed output'))
-            app=self.run_app(self.app(root),root)
-            self.assertTrue(any('JSONDecodeError' in item.value for item in app.error))
-            self.assertTrue(any(item.value=='malformed output' for item in app.code))
-            batch=next(Path(root).glob('*/manifest.json')).parent
-            file=batch/f'{results[0].run_id}.json'
-            legacy=results[0].model_dump(mode='json');legacy.update(schema_version='1.0',comprehension=None)
-            file.write_text(json.dumps(legacy))
-            app=self.run_app(self.app(root),root)
-            self.assertTrue(any('No AI calls recorded' in item.value for item in app.info))
+    def test_model_filters_cross_experiments_and_keep_mixed_runs(self):
+        mixed = self.saved_run()
+        self.saved_profile(mixed, model="Model A")
+        self.saved_profile(mixed, repetition=2, model="Model B")
+        other = self.saved_run("other", "run-2", case="S01")
+        self.saved_profile(other, run_id="run-2", model="Model B")
+        self.saved_run("unknown", "run-3")
+        first = next(run for run in scan(self.root)[0] if run.run_id == "run-1")
+        self.assertEqual(run_models(self.root, first), ("Model A", "Model B"))
+        app = self.run_app()
+        app.multiselect[0].select("Model A")
+        self.run_app(app)
+        self.assertEqual(app.dataframe[0].value["Run ID"].tolist(), ["run-1"])
+        app.switch_page("dashboard/pages/compare.py")
+        self.run_app(app)
+        app.selectbox(key="compare_left_model").select("Model A")
+        app.selectbox(key="compare_right_model").select("Model B")
+        self.run_app(app)
+        self.assertTrue(app.selectbox(key="compare_left").value.endswith("/run-1"))
+        self.assertTrue(app.selectbox(key="compare_right").value.endswith("/run-2"))
 
-    def test_sensitive_call_output_is_redacted_before_display(self):
-        with tempfile.TemporaryDirectory() as root:
-            batch=Path(root)/'batch';batch.mkdir()
-            value=self.results[0].model_dump(mode='json')
-            value['comprehension']['calls'][0]['raw_output']='password=hidden-value person@example.org'
-            (batch/'run.json').write_text(json.dumps(value))
-            (batch/'manifest.json').write_text(json.dumps({'schema_version':'1.0','status':'completed',
-                'runs':[{'experiment_id':'S01','case_key':'S01','file':'run.json','status':'passed'}]}))
-            app=self.run_app(self.app(root),root)
-            rendered=' '.join(item.value for item in app.code)
-            self.assertNotIn('hidden-value',rendered)
-            self.assertNotIn('person@example.org',rendered)
-            self.assertIn('[REDACTED]',rendered)
+    def test_reads_sidecars_when_snapshot_is_missing(self):
+        directory = self.saved_run()
+        citation = self.saved_profile(directory)
+        (self.root / directory / "result.json").unlink()
+        self.write(f"{directory}/mcdm/session/ranking.json",
+                   {"rankings": [{"alternative_id": "A", "closeness_coefficient": 0.9}]})
+        self.write(f"{directory}/mcdm/session/pairwise_matrix.json", [[1.0]])
+        run = scan(self.root)[0][0]
+        numerical = load_mcdm(run)
+        artifact = load_stage(run, 1, "Session profile")[0][""]
+        item = resolve(artifact, citation, numerical)
+        self.assertEqual(item.numerical_file, "mcdm/session/ranking.json")
+        self.assertEqual(numerical.entities[("session", run.case)]["pairwise_matrix"], [[1.0]])
+        self.assertTrue(numerical.issues)
 
-    def test_retry_attempt_errors_remain_with_the_selected_call(self):
-        with tempfile.TemporaryDirectory() as root:
-            batch=Path(root)/'batch';batch.mkdir()
-            value=self.results[0].model_dump(mode='json')
-            calls=value['comprehension']['calls']
-            retry={**calls[0], 'call_id':'retry-attempt', 'status':'retrying', 'attempt':1,
-                   'raw_output':None,'parsed_output':None,'verification':[],'receipt':None,
-                   'error':{'type':'APIConnectionError','message':'Transient transport failure'}}
-            calls[0]['attempt']=2
-            value['comprehension']['calls']=[retry,*calls]
-            (batch/'run.json').write_text(json.dumps(value))
-            (batch/'manifest.json').write_text(json.dumps({'schema_version':'1.0','status':'completed',
-                'runs':[{'experiment_id':'S01','case_key':'S01','file':'run.json','status':'passed'}]}))
-            app=self.run_app(self.app(root),root)
-            selector=next(w for w in app.selectbox if w.label=='AI call')
-            self.assertEqual(len(selector.options),4)
-            self.assertTrue(any('Transient transport failure' in item.value for item in app.error))
-            self.assertTrue(any('retry-attempt' in item.value for item in app.caption))
-            selector.select_index(1)
-            self.run_app(app,root)
-            self.assertFalse(any('Transient transport failure' in item.value for item in app.error))
-            self.assertTrue(any(calls[0]['call_id'] in item.value for item in app.caption))
+    def test_both_advisory_versions_and_bad_version(self):
+        directory = self.saved_run()
+        run = scan(self.root)[0][0]
+        path = f"{directory}/ai/repetitions/r001/policy_decision_advisory/artifact.json"
+        for version, subject in (("v1", "improvements"), ("v2", "evaluation_improvements")):
+            with self.subTest(version=version):
+                self.write(path, {"schema_version": "advisory-artifact-export-v1", "artifact": {
+                    "request": {"run_id": run.run_id, "ai_repetition": 1, "stage": "policy_decision_advisory"},
+                    "response": {"schema_version": f"policy-decision-advisory-response-{version}",
+                                 subject: [{"issue": "Test the assumptions.", "confidence": "low"}]},
+                }})
+                artifact = load_stage(run, 1, "Decision advisory")[0][""]
+                self.assertEqual(sections(artifact)[subject][1][0].body["confidence"], "low")
+        self.write(path, {"schema_version": "advisory-artifact-export-v1", "artifact": {
+            "request": {"run_id": run.run_id, "ai_repetition": 1, "stage": "policy_decision_advisory"},
+            "response": {"schema_version": ["malformed"]},
+        }})
+        self.assertTrue(load_stage(run, 1, "Decision advisory")[1])
 
-    def test_batch_preflight_is_displayed_separately_from_run_calls(self):
-        from src.preflight import PreflightRecord
-        with tempfile.TemporaryDirectory() as root:
-            batch=Path(root)/'batch';batch.mkdir()
-            value=self.results[0].model_dump(mode='json')
-            (batch/'run.json').write_text(json.dumps(value))
-            (batch/'manifest.json').write_text(json.dumps({'schema_version':'1.0','status':'completed',
-                'runs':[{'experiment_id':'S01','case_key':'S01','file':'run.json','status':'passed'}]}))
-            record=PreflightRecord(call_id='batch-probe',batch_id='batch',started_at='start',completed_at='end',
-                duration_seconds=.1,messages=[{'role':'user','content':'Connectivity check.'}],
-                input={'model':'test-model','max_tokens':8},configuration={'max_retries':0},
-                raw_output='OK',response={'choices':[{'finish_reason':'stop'}]},receipt={'response_id':'probe-id'})
-            (batch/'preflight.json').write_text(record.model_dump_json())
-            before={p:p.stat().st_mtime_ns for p in batch.iterdir()}
-            app=self.run_app(self.app(root),root)
-            self.assertTrue(any(item.label=='Batch startup check' for item in app.expander))
-            self.assertTrue(any('batch-probe' in item.value and 'Batch: batch' in item.value for item in app.caption))
-            self.assertIn('Connectivity check.',[item.value for item in app.code])
-            self.assertIn('OK',[item.value for item in app.code])
-            self.assertEqual(len(next(w for w in app.selectbox if w.label=='AI call').options),3)
-            self.assertEqual(before,{p:p.stat().st_mtime_ns for p in batch.iterdir()})
-            bad=record.model_copy(update={'batch_id':'other-batch'})
-            (batch/'preflight.json').write_text(bad.model_dump_json())
-            app=self.run_app(self.app(root),root)
-            self.assertTrue(any('Cannot read batch startup check' in item.value for item in app.warning))
-
-
-if __name__=='__main__':
-    unittest.main()
+    def test_pages_and_evidence_destination(self):
+        directory = self.saved_run()
+        self.saved_profile(directory)
+        self.write(f"{directory}/ai/repetitions/r001/data_comprehension/session_profile/calls/a001.json",
+                   {"status": "completed", "api_key": "fixture-secret-value"})
+        self.saved_profile(self.saved_run("second", "run-2", score=0.7), run_id="run-2")
+        files = {p: p.stat().st_mtime_ns for p in self.root.rglob("*.json")}
+        app = self.run_app()
+        self.assertEqual(len(app.dataframe[0].value), 2)
+        app.switch_page("dashboard/pages/mcdm.py")
+        run = next(run for run in scan(self.root)[0] if run.run_id == "run-1")
+        app.query_params.update(
+            run=run.key, section="Calculations", scope="session", entity="S00/control",
+            source="result.json", field="/mcdm/session/ranking/rankings/0/closeness_coefficient",
+        )
+        self.run_app(app)
+        self.assertTrue(any(element.value == "0.9" for element in app.text))
+        app.switch_page("dashboard/pages/ai.py")
+        self.run_app(app)
+        app.selectbox(key="ai_stage").select("Session profile")
+        self.run_app(app)
+        self.assertTrue(any(element.value == "A ranks first." for element in app.text))
+        app.session_state["ai_stage_details_ranking_0_evidence"] = True
+        self.run_app(app)
+        link = next(item for item in app.page_link if item.label == "Open source in MCDM results")
+        self.assertEqual(parse_qs(link.query_string)["run"], [run.key])
+        app.session_state["ai_stage_details_raw"] = True
+        self.run_app(app)
+        self.assertTrue(app.json)
+        app.session_state["ai_audit"] = True
+        self.run_app(app)
+        self.assertTrue(any("[REDACTED]" in element.value for element in app.json))
+        self.assertTrue(all("fixture-secret-value" not in element.value for element in app.json))
+        app.switch_page("dashboard/pages/compare.py")
+        self.run_app(app)
+        self.assertEqual(len(app.dataframe), 3)
+        app.get("segmented_control")[0].set_value("AI interpretation")
+        self.run_app(app)
+        app.selectbox(key="compare_stage").select("Session profile")
+        self.run_app(app)
+        self.assertEqual(sum(element.value == "A ranks first." for element in app.text), 2)
+        self.assertEqual(files, {p: p.stat().st_mtime_ns for p in files})

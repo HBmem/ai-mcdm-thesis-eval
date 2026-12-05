@@ -4,6 +4,7 @@ pydantic==2.14.2
 jsonschema==4.26.0
 pandas==3.1.0
 streamlit==1.66.1
+streamlit-extras==1.6.0
 openai==3.42.0
 python-dotenv==1.2.4
 pyDecision==5.1.8
